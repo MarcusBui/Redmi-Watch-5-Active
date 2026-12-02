@@ -185,13 +185,15 @@ class WeatherFetcher(
                 saveCache(data, location.latitude, location.longitude)
                 data
             } else {
-                // Mạng trả lỗi: dùng cache còn hạn thay vì trả null
+                // Mạng trả lỗi: dùng cache còn hạn thay vì trả null; hết cache
+                // còn hạn thì dùng cả thời tiết cũ — còn hơn không có gì gửi
+                // lên đồng hồ (log ghi rõ là dữ liệu cũ).
                 onLog("Open-Meteo không trả dữ liệu — dùng thời tiết đã lưu (nếu còn hạn)")
-                loadCache()
+                loadCache() ?: loadExpiredCache()
             }
         } catch (e: Exception) {
             onLog("Lấy thời tiết lỗi mạng: ${e.javaClass.simpleName}: ${e.message}")
-            loadCache()
+            loadCache() ?: loadExpiredCache()
         }
     }
 
@@ -270,18 +272,49 @@ class WeatherFetcher(
             "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure_msl" +
             "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
             "&forecast_days=6&timezone=auto"
+        // Ghi lại URL đầy đủ để chẩn đoán: mở link này trên trình duyệt sẽ
+        // thấy đúng lỗi mà Open-Meteo trả (trước đây chỉ log mã HTTP).
+        onLog("Gọi Open-Meteo: $urlStr")
+        val (data, code) = getForecast(urlStr, city)
+        if (data != null) return data
+        // Chỉ thử lại khi 400 (có thể do 1 tham số nào đó); 429 là hết hạn mức
+        // ngày, thử lại cũng lỗi y vậy nên đừng tốn lượt.
+        if (code == 400) {
+            onLog("Thử lại với tham số tối thiểu…")
+            val minimalUrl = "https://api.open-meteo.com/v1/forecast" +
+                "?latitude=$lat&longitude=$lon" +
+                "&current=temperature_2m,weather_code" +
+                "&daily=weather_code,temperature_2m_max,temperature_2m_min" +
+                "&forecast_days=6&timezone=auto"
+            return getForecast(minimalUrl, city).first
+        }
+        return null
+    }
+
+    /** Gọi 1 URL Open-Meteo, trả (dữ liệu, mã HTTP) + ghi log chi tiết khi lỗi. */
+    private fun getForecast(urlStr: String, city: String): Pair<WeatherData?, Int> {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 10_000
             requestMethod = "GET"
         }
         try {
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                onLog("Open-Meteo trả HTTP ${conn.responseCode}")
-                return null
+            val code = conn.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                val body = try {
+                    conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                } catch (_: Exception) {
+                    ""
+                }.take(300)
+                if (code == 429) {
+                    onLog("Open-Meteo trả HTTP 429 — hết hạn mức ngày (10.000 lượt/IP/ngày, IP mạng di động dùng chung nên dễ hết), thử lại ngày mai")
+                } else {
+                    onLog("Open-Meteo trả HTTP $code: $body")
+                }
+                return null to code
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
-            return parse(body, city)
+            return parse(body, city) to code
         } finally {
             conn.disconnect()
         }
@@ -357,36 +390,54 @@ class WeatherFetcher(
         return try {
             val j = JSONObject(jsonStr)
             if (System.currentTimeMillis() - j.optLong("at") > CACHE_MAX_AGE_MS) return null
-            val daily = ArrayList<DailyForecast>()
-            val arr = j.optJSONArray("daily")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    daily.add(
-                        DailyForecast(
-                            date = o.optString("d"),
-                            conditionWmo = o.optInt("c"),
-                            minC = o.optInt("mn"),
-                            maxC = o.optInt("mx"),
-                            sunriseIso = o.optString("sr"),
-                            sunsetIso = o.optString("ss")
-                        )
-                    )
-                }
-            }
-            WeatherData(
-                locationName = j.optString("city"),
-                temperatureC = j.optInt("t"),
-                humidity = j.optInt("h"),
-                conditionWmo = j.optInt("c"),
-                windKmh = j.optDouble("w"),
-                windDirectionDeg = j.optInt("wd"),
-                pressureHpa = j.optDouble("p"),
-                fetchedAtMs = j.optLong("at"),
-                daily = daily
-            )
+            parseCached(j)
         } catch (_: Exception) {
             null
         }
+    }
+
+    /** Dùng cả thời tiết đã quá hạn 3 giờ — còn hơn không có gì gửi lên đồng hồ. */
+    private fun loadExpiredCache(): WeatherData? {
+        val jsonStr = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("data", null) ?: return null
+        return try {
+            val j = JSONObject(jsonStr)
+            val ageMin = (System.currentTimeMillis() - j.optLong("at")) / 60_000
+            onLog("Dùng thời tiết cũ đã lưu ${ageMin} phút trước (đã quá hạn 3 giờ)")
+            parseCached(j)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseCached(j: JSONObject): WeatherData {
+        val daily = ArrayList<DailyForecast>()
+        val arr = j.optJSONArray("daily")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                daily.add(
+                    DailyForecast(
+                        date = o.optString("d"),
+                        conditionWmo = o.optInt("c"),
+                        minC = o.optInt("mn"),
+                        maxC = o.optInt("mx"),
+                        sunriseIso = o.optString("sr"),
+                        sunsetIso = o.optString("ss")
+                    )
+                )
+            }
+        }
+        return WeatherData(
+            locationName = j.optString("city"),
+            temperatureC = j.optInt("t"),
+            humidity = j.optInt("h"),
+            conditionWmo = j.optInt("c"),
+            windKmh = j.optDouble("w"),
+            windDirectionDeg = j.optInt("wd"),
+            pressureHpa = j.optDouble("p"),
+            fetchedAtMs = j.optLong("at"),
+            daily = daily
+        )
     }
 }
