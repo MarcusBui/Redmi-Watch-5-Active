@@ -628,6 +628,7 @@ class WatchService : Service() {
         // lỗi nên log cũ báo "đã mở" dù thực tế không mở gì (02/12/2026).
         wakeScreenForOpen()
         val fullPkg = resolveFullPackage(watchPkg, id)
+        log("Đã khớp app: ${fullPkg.ifEmpty { "?" }} (đồng hồ gửi: ${watchPkg.ifEmpty { "?" }} #$id)")
         // Lấy PendingIntent mở đúng app/thông báo gốc: thông báo đang hoạt
         // động trước, rồi tới PendingIntent đã lưu, cuối cùng là mở app gốc.
         val pi = resolveOpenIntent(fullPkg, id)
@@ -803,6 +804,13 @@ class WatchService : Service() {
                 k.endsWith(suffix) && k.substringBeforeLast("|").startsWith(watchPkg)
             }?.value?.let { return it }
             lookupPersistedPackage(watchPkg, id)?.let { return it }
+            // Khớp tiền tố, bỏ qua id: bản ghi của đúng thông báo đó có thể
+            // đã mất (vd user tắt thông báo trên điện thoại, hoặc service
+            // khởi động lại), nhưng app thì đã từng gửi thông báo qua app
+            // mình nên tên package vẫn còn trong danh sách đã biết. Trước
+            // đây thiếu bước này nên chỉ những app vừa gửi thông báo xong
+            // (vd Zalo) mới khớp được, app khác thì khớp hụt (02/12/2026).
+            knownPackages().firstOrNull { it.startsWith(watchPkg) }?.let { return it }
         } else {
             notificationPackages.entries.firstOrNull { (k, _) -> k.endsWith(suffix) }
                 ?.value?.let { return it }
@@ -811,6 +819,11 @@ class WatchService : Service() {
         }
         return watchPkg
     }
+
+    /** Mọi package đã từng gửi thông báo qua app mình (bộ nhớ + đã lưu bền). */
+    private fun knownPackages(): Set<String> =
+        notificationPackages.values.toSet() +
+            persistedNotificationEntries().map { it.substringBeforeLast("|") }
 
     private fun persistedNotificationEntries(): Set<String> =
         getSharedPreferences("notif_map", Context.MODE_PRIVATE)

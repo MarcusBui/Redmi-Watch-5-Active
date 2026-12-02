@@ -13,8 +13,8 @@ android {
         applicationId = "vn.bui.watch5active"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.2.5"
+        versionCode = 8
+        versionName = "0.2.6"
     }
 
     buildTypes {
