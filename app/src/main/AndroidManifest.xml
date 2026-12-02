@@ -6,7 +6,8 @@
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <!-- Quét BLE (tìm service GATT/DLVP): neverForLocation để không cần quyền vị trí cho việc quét -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
     <!-- Vị trí: trước đây chỉ cần tới API 30 để quét BLE; giờ cần trên mọi
          phiên bản để lấy vị trí gửi thời tiết lên đồng hồ -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />

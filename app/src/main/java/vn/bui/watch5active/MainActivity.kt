@@ -36,6 +36,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import vn.bui.watch5active.data.AuthKeyStore
+import vn.bui.watch5active.service.BleGattScanner
 import vn.bui.watch5active.service.WatchNotificationListener
 import vn.bui.watch5active.service.WatchService
 
@@ -45,13 +46,22 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
 
+    // Quét BLE + đọc GATT service (DLVP) — độc lập với kết nối Classic SPP.
+    private lateinit var bleScanner: BleGattScanner
+
     private var notifAccessEnabled by mutableStateOf(false)
     private var fullScreenAllowed by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestPermissions()
+        bleScanner = BleGattScanner(this)
         setContent { WatchScreen() }
+    }
+
+    override fun onDestroy() {
+        if (::bleScanner.isInitialized) bleScanner.stop()
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -196,6 +206,9 @@ class MainActivity : ComponentActivity() {
                 }
                 OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_SEND_WEATHER) }) {
                     Text("Gửi thời tiết lên đồng hồ")
+                }
+                OutlinedButton(onClick = { bleScanner.startScan() }) {
+                    Text("Quét GATT (BLE)")
                 }
             }
             Text(weather ?: "Chưa có thời tiết")
