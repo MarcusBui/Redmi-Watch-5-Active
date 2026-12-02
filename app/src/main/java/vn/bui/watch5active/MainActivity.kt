@@ -1,6 +1,7 @@
 package vn.bui.watch5active
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -45,6 +46,7 @@ class MainActivity : ComponentActivity() {
     ) { }
 
     private var notifAccessEnabled by mutableStateOf(false)
+    private var fullScreenAllowed by mutableStateOf(true)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,6 +59,13 @@ class MainActivity : ComponentActivity() {
         // Quyền đọc thông báo do user bật trong Cài đặt hệ thống — kiểm tra
         // lại mỗi lần quay về app để cập nhật dòng trạng thái.
         notifAccessEnabled = isNotificationAccessEnabled()
+        // Android 14+: mở app từ đồng hồ lúc máy đang khóa cần quyền
+        // "Thông báo toàn màn hình" (dưới 14 thì luôn được phép).
+        fullScreenAllowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            getSystemService(NotificationManager::class.java)?.canUseFullScreenIntent() ?: false
+        } else {
+            true
+        }
     }
 
     private fun isNotificationAccessEnabled(): Boolean {
@@ -151,6 +160,18 @@ class MainActivity : ComponentActivity() {
                 OutlinedButton(onClick = {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 }) { Text("Bật quyền đọc thông báo") }
+            }
+
+            // Mở app từ đồng hồ lúc máy đang khóa cần quyền này (Android 14+)
+            if (!fullScreenAllowed) {
+                Text("Thông báo toàn màn hình: CHƯA BẬT — bấm trên đồng hồ lúc máy khóa sẽ không mở được app, bấm nút dưới để bật")
+                OutlinedButton(onClick = {
+                    startActivity(
+                        Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                            data = android.net.Uri.parse("package:$packageName")
+                        }
+                    )
+                }) { Text("Bật thông báo toàn màn hình") }
             }
 
             // Hoạt động đã đồng bộ từ đồng hồ

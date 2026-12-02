@@ -625,28 +625,97 @@ class WatchService : Service() {
         // lỗi nên log cũ báo "đã mở" dù thực tế không mở gì (02/12/2026).
         wakeScreenForOpen()
         val fullPkg = resolveFullPackage(watchPkg, id)
-        // 1. Thông báo đang hoạt động (không cần lưu trữ gì trước)
-        if (fullPkg.isNotEmpty() && WatchNotificationListener.openLiveNotification(fullPkg, id)) {
-            logOpenResult()
+        // Lấy PendingIntent mở đúng app/thông báo gốc: thông báo đang hoạt
+        // động trước, rồi tới PendingIntent đã lưu, cuối cùng là mở app gốc.
+        val pi = resolveOpenIntent(fullPkg, id)
+        if (pi == null) {
+            log("Không còn thông báo gốc để mở (đã tắt hoặc app khởi động lại) — mở app thay thế")
+            openAppOnPhone(fullPkg)
             return
         }
-        // 2. PendingIntent đã lưu lúc nhận thông báo
-        val pi = notificationIntents["$fullPkg|$id"]
-        if (pi != null) {
-            try {
-                pi.send()
-                logOpenResult()
-                return
-            } catch (e: PendingIntent.CanceledException) {
-                log("Thông báo gốc đã hết hạn — mở app thay thế")
-            } catch (e: Exception) {
-                log("Mở thông báo gốc lỗi (${e.javaClass.simpleName}) — mở app thay thế")
-            }
-        } else {
-            log("Không còn thông báo gốc để mở (đã tắt hoặc app khởi động lại) — mở app thay thế")
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true) {
+            // Máy đang khóa: mở trực tiếp từ nền sẽ bị chặn trong im lặng.
+            // Dùng thông báo toàn màn hình để hệ thống tự mở app sau khi
+            // user mở khóa (cần quyền "Thông báo toàn màn hình" trên
+            // Android 14+ — bật bằng nút trong app).
+            postFullScreenOpen(pi, fullPkg)
+            return
         }
-        // 3 + 4. Mở app gốc, rồi tới app companion
-        openAppOnPhone(fullPkg)
+        try {
+            pi.send()
+            log("Đã mở thông báo gốc trên điện thoại")
+        } catch (e: PendingIntent.CanceledException) {
+            log("Thông báo gốc đã hết hạn — mở app thay thế")
+            openAppOnPhone(fullPkg)
+        } catch (e: Exception) {
+            log("Mở thông báo gốc lỗi (${e.javaClass.simpleName}) — mở app thay thế")
+            openAppOnPhone(fullPkg)
+        }
+    }
+
+    /** PendingIntent mở app/thông báo gốc: live trước, đã lưu sau, mở app cuối. */
+    private fun resolveOpenIntent(pkg: String, id: Int): PendingIntent? {
+        if (pkg.isEmpty()) return null
+        WatchNotificationListener.getLiveContentIntent(pkg, id)?.let { return it }
+        notificationIntents["$pkg|$id"]?.let { return it }
+        return try {
+            val launch = packageManager.getLaunchIntentForPackage(pkg) ?: return null
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            PendingIntent.getActivity(
+                this, id, launch,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Máy đang khóa màn hình: gửi thông báo toàn màn hình (full-screen
+     * intent) để hệ thống tự mở app sau khi user mở khóa. Android 14+ cần
+     * quyền USE_FULL_SCREEN_INTENT — chưa bật thì thông báo chỉ hiện dạng
+     * heads-up, bấm vào vẫn mở được app.
+     */
+    private fun postFullScreenOpen(pi: PendingIntent, pkg: String) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        val channelId = "open_on_phone"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId, "Mở trên điện thoại", NotificationManager.IMPORTANCE_HIGH
+            )
+            nm.createNotificationChannel(channel)
+        }
+        val appName = try {
+            packageManager.getApplicationLabel(
+                packageManager.getApplicationInfo(pkg, 0)
+            ).toString()
+        } catch (_: Exception) {
+            pkg
+        }
+        val canFullScreen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            nm.canUseFullScreenIntent()
+        } else {
+            true
+        }
+        val notif = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("Mở $appName trên điện thoại")
+            .setContentText("Bấm trên đồng hồ — mở khóa để xem")
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .build()
+        nm.notify(9001, notif)
+        // Dọn thông báo sau 15 giây nếu user không bấm (đã mở app rồi thì khỏi vướng).
+        Handler(Looper.getMainLooper()).postDelayed({ nm.cancel(9001) }, 15_000)
+        if (canFullScreen) {
+            log("Điện thoại đang khóa — đã gửi yêu cầu mở $appName, mở khóa để xem")
+        } else {
+            log("Điện thoại đang khóa và chưa bật 'Thông báo toàn màn hình' — mở khóa rồi bấm vào thông báo 'Mở $appName' để mở app")
+        }
     }
 
     /**
@@ -668,19 +737,6 @@ class WatchService : Service() {
             Thread.sleep(500)
         } catch (_: Exception) {
             // Không bật được màn hình thì vẫn thử mở như cũ.
-        }
-    }
-
-    /**
-     * Ghi log trung thực sau khi gửi lệnh mở: nếu máy đang khóa màn hình thì
-     * app chỉ hiện sau khi user mở khóa, nên báo rõ thay vì nói "đã mở".
-     */
-    private fun logOpenResult() {
-        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        if (km?.isKeyguardLocked == true) {
-            log("Đã gửi lệnh mở — điện thoại đang khóa màn hình, mở khóa để xem thông báo")
-        } else {
-            log("Đã mở thông báo gốc trên điện thoại")
         }
     }
 

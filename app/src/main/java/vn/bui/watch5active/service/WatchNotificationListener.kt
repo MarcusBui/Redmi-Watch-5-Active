@@ -27,6 +27,21 @@ class WatchNotificationListener : NotificationListenerService() {
         private var instance: WatchNotificationListener? = null
 
         /**
+         * Lấy contentIntent gốc của thông báo đang hoạt động (để mở đúng
+         * thông báo đó). Trả null nếu không tìm thấy hoặc intent đã hết hạn.
+         */
+        fun getLiveContentIntent(pkg: String, id: Int): PendingIntent? {
+            val listener = instance ?: return null
+            val sbns = try {
+                listener.activeNotifications
+            } catch (_: Exception) {
+                return null
+            } ?: return null
+            val sbn = sbns.firstOrNull { it.packageName == pkg && it.id == id } ?: return null
+            return sbn.notification?.contentIntent
+        }
+
+        /**
          * Mở thông báo đang hoạt động theo đúng cách Gadgetbridge làm
          * (NotificationListener.ACTION_OPEN): tìm StatusBarNotification khớp
          * package + id trong danh sách đang hoạt động rồi gọi
@@ -35,14 +50,7 @@ class WatchNotificationListener : NotificationListenerService() {
          * tìm thấy thông báo hoặc intent đã hết hạn.
          */
         fun openLiveNotification(pkg: String, id: Int): Boolean {
-            val listener = instance ?: return false
-            val sbns = try {
-                listener.activeNotifications
-            } catch (_: Exception) {
-                return false
-            } ?: return false
-            val sbn = sbns.firstOrNull { it.packageName == pkg && it.id == id } ?: return false
-            val pi = sbn.notification?.contentIntent ?: return false
+            val pi = getLiveContentIntent(pkg, id) ?: return false
             return try {
                 pi.send()
                 true
