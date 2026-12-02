@@ -1,0 +1,12 @@
+GNU AFFERO GENERAL PUBLIC LICENSE
+Version 3, 19 November 2007
+
+This project is licensed under the GNU Affero General Public License v3.0,
+following Gadgetbridge, from which app/src/main/proto/xiaomi.proto and the
+SPPv2 / Xiaomi auth protocol implementation are derived.
+
+The full text of the AGPL-3.0 is available at:
+https://www.gnu.org/licenses/agpl-3.0.txt
+
+Copyright notices from the original Gadgetbridge files are preserved in
+their file headers.
