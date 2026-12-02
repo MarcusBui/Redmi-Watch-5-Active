@@ -56,6 +56,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        WatchService.isAppInForeground = true
         // Quyền đọc thông báo do user bật trong Cài đặt hệ thống — kiểm tra
         // lại mỗi lần quay về app để cập nhật dòng trạng thái.
         notifAccessEnabled = isNotificationAccessEnabled()
@@ -66,6 +67,11 @@ class MainActivity : ComponentActivity() {
         } else {
             true
         }
+    }
+
+    override fun onPause() {
+        WatchService.isAppInForeground = false
+        super.onPause()
     }
 
     private fun isNotificationAccessEnabled(): Boolean {

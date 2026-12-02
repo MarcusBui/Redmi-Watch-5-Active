@@ -87,6 +87,10 @@ class WatchService : Service() {
         val lastActivitySync = MutableStateFlow<String?>(null)
         val weatherStatus = MutableStateFlow<String?>(null)
 
+        /** MainActivity đang ở phía trước hay không — để kiểm chứng cú nhảy app. */
+        @Volatile
+        var isAppInForeground = false
+
         fun log(line: String) {
             logLines.value = (logLines.value + line).takeLast(200)
         }
@@ -607,13 +611,12 @@ class WatchService : Service() {
 
     /**
      * Bấm "Mở trên điện thoại" trên đồng hồ (type 7 subtype 8,
-     * CMD_OPEN_ON_PHONE) — thử lần lượt cho tới khi mở được:
-     *   1. Cách của Gadgetbridge (NotificationListener.ACTION_OPEN): tìm
-     *      thông báo đang hoạt động và gọi contentIntent.send().
-     *   2. PendingIntent đã lưu lúc nhận thông báo.
-     *   3. Mở app gốc theo package (launch intent).
-     *   4. Mở lại app companion.
-     * Mỗi bước thất bại đều ghi log rõ lý do, thay vì im lặng như trước.
+     * CMD_OPEN_ON_PHONE) — mở đúng app có thông báo (vd Zalo):
+     *   - Máy khóa: thông báo toàn màn hình để hệ thống mở sau khi mở khóa.
+     *   - Máy không khóa: mở app bằng launch intent trước (chắc chắn nhảy
+     *     sang app), rồi gửi tiếp contentIntent để vào đúng đoạn chat.
+     * Sau 1,5 giây mà app mình vẫn ở phía trước thì cú nhảy đã không xảy
+     * ra — ghi log rõ và gửi thông báo toàn màn hình để bấm vào mở tay.
      */
     private fun handleOpenOnPhone(nid: XiaomiProto.NotificationId) {
         val watchPkg = nid.`package`
@@ -642,15 +645,69 @@ class WatchService : Service() {
             postFullScreenOpen(pi, fullPkg)
             return
         }
+        // Máy không khóa: mở app gốc trước bằng launch intent — đây là cái
+        // user cần ("nhảy qua app có thông báo", vd Zalo), và là cách chắc
+        // chắn nhất khi app companion đang mở trên điện thoại. contentIntent
+        // gửi từ service có lúc bị chặn trong im lặng nên chỉ dùng để vào
+        // đúng đoạn chat sau đó, không dựa vào mỗi nó (02/12/2026).
+        val appName = appLabel(fullPkg)
+        val launch = try {
+            if (fullPkg.isNotEmpty()) packageManager.getLaunchIntentForPackage(fullPkg) else null
+        } catch (_: Exception) {
+            null
+        }
+        if (launch == null) {
+            // Không có launch intent: thử contentIntent trực tiếp như cũ.
+            try {
+                pi.send()
+                log("Đã mở thông báo gốc trên điện thoại")
+            } catch (e: PendingIntent.CanceledException) {
+                log("Thông báo gốc đã hết hạn — mở app thay thế")
+                openAppOnPhone(fullPkg)
+            } catch (e: Exception) {
+                log("Mở thông báo gốc lỗi (${e.javaClass.simpleName}) — mở app thay thế")
+                openAppOnPhone(fullPkg)
+            }
+            return
+        }
         try {
-            pi.send()
-            log("Đã mở thông báo gốc trên điện thoại")
-        } catch (e: PendingIntent.CanceledException) {
-            log("Thông báo gốc đã hết hạn — mở app thay thế")
-            openAppOnPhone(fullPkg)
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(launch)
+            log("Đã mở $appName trên điện thoại")
         } catch (e: Exception) {
-            log("Mở thông báo gốc lỗi (${e.javaClass.simpleName}) — mở app thay thế")
-            openAppOnPhone(fullPkg)
+            log("Mở app $appName lỗi (${e.javaClass.simpleName}) — thử mở thông báo gốc")
+            try {
+                pi.send()
+            } catch (_: Exception) {
+            }
+            return
+        }
+        // Gửi tiếp contentIntent sau 300ms để vào đúng đoạn chat (nếu nó chạy).
+        Handler(Looper.getMainLooper()).postDelayed({
+            try {
+                pi.send()
+            } catch (_: Exception) {
+            }
+        }, 300)
+        // Kiểm chứng sau 1,5 giây: nếu app mình vẫn đang ở phía trước thì cú
+        // nhảy đã không xảy ra (startActivity bị chặn trong im lặng) — báo
+        // rõ và gửi thông báo toàn màn hình để bồ bấm vào mở tay.
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (isAppInForeground) {
+                log("Vẫn chưa chuyển sang được $appName — đã gửi thông báo 'Mở $appName', bồ bấm vào để mở")
+                postFullScreenOpen(pi, fullPkg)
+            }
+        }, 1500)
+    }
+
+    /** Tên hiển thị của app (vd "Zalo") từ package. */
+    private fun appLabel(pkg: String): String {
+        return try {
+            packageManager.getApplicationLabel(
+                packageManager.getApplicationInfo(pkg, 0)
+            ).toString()
+        } catch (_: Exception) {
+            pkg
         }
     }
 
@@ -686,13 +743,7 @@ class WatchService : Service() {
             )
             nm.createNotificationChannel(channel)
         }
-        val appName = try {
-            packageManager.getApplicationLabel(
-                packageManager.getApplicationInfo(pkg, 0)
-            ).toString()
-        } catch (_: Exception) {
-            pkg
-        }
+        val appName = appLabel(pkg)
         val canFullScreen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             nm.canUseFullScreenIntent()
         } else {
