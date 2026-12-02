@@ -88,6 +88,8 @@ class WatchService : Service() {
     }
 
     private fun connect() {
+        // Ngắt kết nối cũ trước (bấm Kết nối 2 lần trước đây tạo 2 socket song song)
+        if (connection != null) disconnect()
         val hex = AuthKeyStore(this).getAuthKeyHex()
         if (hex == null) {
             status.value = "Chưa có auth key — nhập key trong app trước"
@@ -128,6 +130,7 @@ class WatchService : Service() {
                 sendProtobuf(auth?.buildNonceCommand() ?: return)
             }
             is SppV2.Decoded.Data -> {
+                log("Nhận Data: kênh=${packet.channel} opcode=${packet.opcode} ${packet.payload.size} byte")
                 if (packet.channel != SppV2.Channel.ProtobufCommand) {
                     log("Gói Data kênh ${packet.channel}, opcode=${packet.opcode} — chưa xử lý")
                     return
@@ -265,11 +268,23 @@ class WatchService : Service() {
 
     fun sendProtobuf(cmd: XiaomiProto.Command) {
         val conn = connection ?: return
+        // Sửa lỗi kẹt ở auth (02/12/2026): Gadgetbridge XiaomiSppSupport gửi
+        // lệnh Auth (type 1) qua kênh Authentication — raw channel vẫn là 1
+        // nhưng opcode PLAINTEXT (1), KHÔNG mã hoá. Bản trước gửi qua kênh
+        // ProtobufCommand (opcode ENCRYPTED, mã hoá bằng key toàn 0) nên
+        // đồng hồ không đọc được nonce và không trả WatchNonce về.
+        val channel = if (cmd.type == XiaomiAuth.COMMAND_TYPE) {
+            SppV2.Channel.Authentication
+        } else {
+            SppV2.Channel.ProtobufCommand
+        }
+        val seq = conn.nextSequence()
         val bytes = SppV2.dataPacket(
-            SppV2.Channel.ProtobufCommand,
-            conn.nextSequence(),
+            channel,
+            seq,
             cmd.toByteArray()
         ) { payload -> auth?.encryptV2(payload) ?: payload }
+        log("Gửi Command type=${cmd.type} subtype=${cmd.subtype} kênh=$channel seq=$seq (${bytes.size} byte)")
         conn.write(bytes)
     }
 

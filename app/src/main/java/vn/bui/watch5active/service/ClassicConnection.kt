@@ -77,7 +77,13 @@ class ClassicConnection(
                             // ACK lại gói DATA như XiaomiSppProtocolV2
                             write(SppV2.ackPacket(decoded.sequenceNumber))
                         }
-                        onPacket(decoded)
+                        try {
+                            onPacket(decoded)
+                        } catch (e: Exception) {
+                            // Trước đây exception ở đây chết lặng luôn thread đọc,
+                            // app kẹt không log gì thêm — giờ ghi log để thấy.
+                            onLog("Lỗi xử lý gói SPP: ${e.javaClass.simpleName}: ${e.message}")
+                        }
                     }
                 }
             } catch (e: IOException) {
