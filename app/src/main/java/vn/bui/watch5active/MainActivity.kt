@@ -1,10 +1,12 @@
 package vn.bui.watch5active
 
 import android.Manifest
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,6 +35,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import vn.bui.watch5active.data.AuthKeyStore
+import vn.bui.watch5active.service.WatchNotificationListener
 import vn.bui.watch5active.service.WatchService
 
 class MainActivity : ComponentActivity() {
@@ -41,10 +44,27 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) { }
 
+    private var notifAccessEnabled by mutableStateOf(false)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestPermissions()
         setContent { WatchScreen() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Quyền đọc thông báo do user bật trong Cài đặt hệ thống — kiểm tra
+        // lại mỗi lần quay về app để cập nhật dòng trạng thái.
+        notifAccessEnabled = isNotificationAccessEnabled()
+    }
+
+    private fun isNotificationAccessEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+            ?: return false
+        val component = ComponentName(this, WatchNotificationListener::class.java)
+            .flattenToString()
+        return enabled.contains(component)
     }
 
     private fun requestPermissions() {
@@ -56,6 +76,9 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms += Manifest.permission.POST_NOTIFICATIONS
         }
+        // Vị trí (vị trí gần đúng cũng đủ) để lấy thời tiết gửi lên đồng hồ
+        perms += Manifest.permission.ACCESS_FINE_LOCATION
+        perms += Manifest.permission.ACCESS_COARSE_LOCATION
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
@@ -80,6 +103,9 @@ class MainActivity : ComponentActivity() {
         val steps by WatchService.steps.collectAsState()
         val hr by WatchService.heartRate.collectAsState()
         val authed by WatchService.isAuthenticated.collectAsState()
+        val activity by WatchService.activitySummary.collectAsState()
+        val activitySync by WatchService.lastActivitySync.collectAsState()
+        val weather by WatchService.weatherStatus.collectAsState()
         var authKey by remember { mutableStateOf(AuthKeyStore(this).getAuthKeyHex() ?: "") }
         var savedMsg by remember { mutableStateOf("") }
 
@@ -115,6 +141,31 @@ class MainActivity : ComponentActivity() {
                 OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_FIND_WATCH) }) { Text("Tìm đồng hồ") }
             }
             if (savedMsg.isNotEmpty()) Text(savedMsg)
+
+            // Thông báo điện thoại -> đồng hồ: cần quyền đọc thông báo
+            Text(
+                if (notifAccessEnabled) "Quyền đọc thông báo: ĐÃ BẬT — thông báo sẽ hiện lên đồng hồ"
+                else "Quyền đọc thông báo: CHƯA BẬT — bấm nút dưới để bật"
+            )
+            if (!notifAccessEnabled) {
+                OutlinedButton(onClick = {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                }) { Text("Bật quyền đọc thông báo") }
+            }
+
+            // Hoạt động đã đồng bộ từ đồng hồ
+            Text(activity ?: "Chưa đồng bộ hoạt động hôm nay")
+            activitySync?.let { Text(it) }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_FETCH_ACTIVITY) }) {
+                    Text("Đồng bộ hoạt động")
+                }
+                OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_SEND_WEATHER) }) {
+                    Text("Gửi thời tiết lên đồng hồ")
+                }
+            }
+            Text(weather ?: "Chưa có thời tiết")
+
             Text("Nhật ký:")
             LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 items(logs) { line -> Text(line) }

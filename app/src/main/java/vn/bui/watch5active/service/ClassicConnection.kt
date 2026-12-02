@@ -24,7 +24,11 @@ import vn.bui.watch5active.protocol.SppV2
 class ClassicConnection(
     private val device: BluetoothDevice,
     private val onPacket: (SppV2.Decoded) -> Unit,
-    private val onLog: (String) -> Unit
+    private val onLog: (String) -> Unit,
+    // Gọi khi reader thread kết thúc do MẤT kết nối (đồng hồ ra khỏi tầm,
+    // tắt Bluetooth...). KHÔNG gọi khi disconnect() chủ động (running=false).
+    // WatchService dùng để tự nối lại.
+    private val onDisconnect: () -> Unit = {}
 ) {
     companion object {
         val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
@@ -57,10 +61,15 @@ class ClassicConnection(
             val input = socket?.inputStream ?: return@Thread
             val buffer = mutableListOf<Byte>()
             val chunk = ByteArray(4096)
+            var lost = false
             try {
                 while (running) {
                     val n = input.read(chunk)
-                    if (n <= 0) break
+                    if (n <= 0) {
+                        // Peer đóng socket trong khi mình không chủ động ngắt
+                        if (running) lost = true
+                        break
+                    }
                     for (i in 0 until n) buffer.add(chunk[i])
                     while (true) {
                         val bytes = buffer.toByteArray()
@@ -87,7 +96,19 @@ class ClassicConnection(
                     }
                 }
             } catch (e: IOException) {
-                if (running) onLog("Đứt kết nối SPP: ${e.message}")
+                if (running) {
+                    lost = true
+                    onLog("Đứt kết nối SPP: ${e.message}")
+                }
+            } finally {
+                running = false
+                if (lost) {
+                    try {
+                        onDisconnect()
+                    } catch (e: Exception) {
+                        onLog("Lỗi callback mất kết nối: ${e.message}")
+                    }
+                }
             }
         }, "sppv2-reader").also { it.start() }
     }

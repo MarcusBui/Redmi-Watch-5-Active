@@ -1,0 +1,305 @@
+package vn.bui.watch5active.weather
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Geocoder
+import android.location.Location
+import android.location.LocationManager
+import androidx.core.content.ContextCompat
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import org.json.JSONObject
+
+/**
+ * Lấy thời tiết hiện tại + dự báo ngày từ Open-Meteo (miễn phí, không cần
+ * API key) bằng HttpURLConnection thuần — không thêm dependency.
+ *
+ * Mã điều kiện Open-Meteo (WMO) được map sang mã điều kiện Xiaomi theo
+ * XiaomiWeatherConditions.java (Gadgetbridge): các mã Xiaomi 0-33,
+ * trên 33 đồng hồ có thể crash khi hiển thị icon nên chỉ dùng mã ≤ 33.
+ * Cách gửi lên đồng hồ (Command type 10) theo XiaomiWeatherService.java:
+ * subtype 0 = thời tiết hiện tại, subtype 1 = dự báo ngày.
+ */
+
+data class DailyForecast(
+    val date: String, // yyyy-MM-dd
+    val conditionWmo: Int,
+    val minC: Int,
+    val maxC: Int,
+    val sunriseIso: String, // yyyy-MM-dd'T'HH:mm:ss+07:00
+    val sunsetIso: String
+)
+
+data class WeatherData(
+    val locationName: String,
+    val temperatureC: Int,
+    val humidity: Int,
+    val conditionWmo: Int,
+    val windKmh: Double,
+    val windDirectionDeg: Int,
+    val pressureHpa: Double,
+    val fetchedAtMs: Long,
+    val daily: List<DailyForecast>
+)
+
+/** Mô tả ngắn bằng tiếng Việt cho mã WMO (hiện trên app). */
+fun wmoDescription(code: Int): String = when (code) {
+    0 -> "Trời quang"
+    1 -> "Ít mây"
+    2 -> "Mây rải rác"
+    3 -> "Nhiều mây"
+    45, 48 -> "Sương mù"
+    51, 53, 55 -> "Mưa phùn"
+    56, 57 -> "Mưa phùn đóng băng"
+    61 -> "Mưa nhẹ"
+    63 -> "Mưa vừa"
+    65 -> "Mưa to"
+    66, 67 -> "Mưa đóng băng"
+    71 -> "Tuyết nhẹ"
+    73 -> "Tuyết vừa"
+    75 -> "Tuyết dày"
+    77 -> "Hạt tuyết"
+    80 -> "Mưa rào nhẹ"
+    81 -> "Mưa rào vừa"
+    82 -> "Mưa rào to"
+    85, 86 -> "Mưa tuyết"
+    95 -> "Dông"
+    96, 99 -> "Dông kèm mưa đá"
+    else -> "Trời quang"
+}
+
+/** Map mã WMO (Open-Meteo) sang mã điều kiện Xiaomi (0-33). */
+fun wmoToXiaomi(code: Int): Int = when (code) {
+    0 -> 0 // CLEAR_SKY
+    1, 2 -> 1 // CLOUDY
+    3 -> 2 // OVERCAST
+    45, 48 -> 18 // MIST
+    51, 53, 55 -> 7 // LIGHT_RAIN
+    56, 57 -> 19 // FREEZING_RAIN
+    61 -> 7 // LIGHT_RAIN
+    63 -> 8 // MODERATE_RAIN
+    65 -> 9 // HEAVY_RAINFALL
+    66, 67 -> 19 // FREEZING_RAIN
+    71 -> 14 // LIGHT_SNOW
+    73 -> 15 // MODERATE_SNOW
+    75 -> 16 // HEAVY_SNOW
+    77 -> 13 // SNOW_SHOWERS
+    80 -> 3 // SHOWER
+    81 -> 8 // MODERATE_RAIN
+    82 -> 9 // HEAVY_RAINFALL
+    85 -> 13 // SNOW_SHOWERS
+    86 -> 16 // HEAVY_SNOW
+    95 -> 4 // THUNDERSTORM
+    96, 99 -> 4 // THUNDERSTORM
+    else -> 0 // CLEAR_SKY
+}
+
+/** km/h sang thang Beaufort (Gadgetbridge gửi gió theo Beaufort). */
+fun kmhToBeaufort(kmh: Double): Int = when {
+    kmh < 1 -> 0
+    kmh < 6 -> 1
+    kmh < 12 -> 2
+    kmh < 20 -> 3
+    kmh < 29 -> 4
+    kmh < 39 -> 5
+    kmh < 50 -> 6
+    kmh < 62 -> 7
+    kmh < 75 -> 8
+    kmh < 89 -> 9
+    kmh < 103 -> 10
+    kmh < 118 -> 11
+    else -> 12
+}
+
+/** Định dạng ISO có múi giờ kiểu Gadgetbridge: 2026-12-02T09:30:00+07:00 */
+fun formatIsoWithOffset(timeMs: Long): String {
+    val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+    val s = sdf.format(Date(timeMs))
+    return StringBuilder(s).insert(22, ':').toString()
+}
+
+class WeatherFetcher(private val context: Context) {
+
+    companion object {
+        private const val PREFS = "weather_cache"
+        private const val CACHE_MAX_AGE_MS = 3 * 60 * 60 * 1000L // 3 giờ
+    }
+
+    /** Chạy trên thread nền — lấy vị trí, gọi Open-Meteo, cache lại. */
+    fun fetch(): WeatherData? {
+        val location = lastKnownLocation()
+        if (location == null) {
+            // Không có vị trí mới: thử dùng cache (vị trí + thời tiết cũ)
+            val cached = loadCache()
+            if (cached != null) return cached
+            return null
+        }
+        val city = cityName(location.latitude, location.longitude)
+        return try {
+            val data = fetchFromNetwork(location.latitude, location.longitude, city)
+            if (data != null) {
+                saveCache(data, location.latitude, location.longitude)
+                data
+            } else {
+                // Mạng trả lỗi: dùng cache còn hạn thay vì trả null
+                loadCache()
+            }
+        } catch (e: Exception) {
+            loadCache()
+        }
+    }
+
+    private fun lastKnownLocation(): Location? {
+        val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!fine && !coarse) return null
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val candidates = listOfNotNull(
+            runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull(),
+            runCatching { lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER) }.getOrNull(),
+            runCatching { lm.getLastKnownLocation(LocationManager.PASSIVE_PROVIDER) }.getOrNull()
+        )
+        // Vị trí mới nhất; bỏ vị trí quá cũ (> 1 ngày) vì có thể là vị trí giả
+        return candidates.maxByOrNull { it.time }
+            ?.takeIf { System.currentTimeMillis() - it.time < 24 * 60 * 60 * 1000L }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun cityName(lat: Double, lon: Double): String {
+        return try {
+            val geocoder = Geocoder(context, Locale("vi"))
+            val addresses = geocoder.getFromLocation(lat, lon, 1)
+            val a = addresses?.firstOrNull()
+            a?.locality ?: a?.subAdminArea ?: a?.adminArea ?: "Vị trí hiện tại"
+        } catch (_: Exception) {
+            "Vị trí hiện tại"
+        }
+    }
+
+    private fun fetchFromNetwork(lat: Double, lon: Double, city: String): WeatherData? {
+        val urlStr = "https://api.open-meteo.com/v1/forecast" +
+            "?latitude=$lat&longitude=$lon" +
+            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure_msl" +
+            "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
+            "&forecast_days=6&timezone=auto"
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            requestMethod = "GET"
+        }
+        try {
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            return parse(body, city)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun parse(body: String, city: String): WeatherData? {
+        val root = JSONObject(body)
+        val current = root.optJSONObject("current") ?: return null
+        val dailyObj = root.optJSONObject("daily") ?: return null
+        val times = dailyObj.optJSONArray("time") ?: return null
+        val codes = dailyObj.optJSONArray("weather_code") ?: return null
+        val maxs = dailyObj.optJSONArray("temperature_2m_max") ?: return null
+        val mins = dailyObj.optJSONArray("temperature_2m_min") ?: return null
+        val sunrises = dailyObj.optJSONArray("sunrise")
+        val sunsets = dailyObj.optJSONArray("sunset")
+
+        val daily = ArrayList<DailyForecast>()
+        for (i in 0 until minOf(6, times.length())) {
+            val sunriseRaw = sunrises?.optString(i).orEmpty()
+            val sunsetRaw = sunsets?.optString(i).orEmpty()
+            daily.add(
+                DailyForecast(
+                    date = times.optString(i),
+                    conditionWmo = codes.optInt(i),
+                    minC = mins.optDouble(i).toInt(),
+                    maxC = maxs.optDouble(i).toInt(),
+                    sunriseIso = isoLocalToOffset(sunriseRaw),
+                    sunsetIso = isoLocalToOffset(sunsetRaw)
+                )
+            )
+        }
+        return WeatherData(
+            locationName = city,
+            temperatureC = current.optDouble("temperature_2m").toInt(),
+            humidity = current.optInt("relative_humidity_2m"),
+            conditionWmo = current.optInt("weather_code"),
+            windKmh = current.optDouble("wind_speed_10m"),
+            windDirectionDeg = current.optInt("wind_direction_10m"),
+            pressureHpa = current.optDouble("surface_pressure_msl"),
+            fetchedAtMs = System.currentTimeMillis(),
+            daily = daily
+        )
+    }
+
+    /** "2026-12-02T05:48" (giờ địa phương, không múi giờ) -> "...T05:48:00+07:00" */
+    private fun isoLocalToOffset(raw: String): String {
+        if (raw.isEmpty()) return ""
+        return try {
+            val parsed = SimpleDateFormat("yyyy-MM-dd'T'HH:mm", Locale.US).parse(raw)
+                ?: return ""
+            formatIsoWithOffset(parsed.time)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun saveCache(data: WeatherData, lat: Double, lon: Double) {
+        // Lưu gọn bằng JSON tự build (tránh thêm thư viện serialize)
+        val dailyJson = data.daily.joinToString(",") {
+            """{"d":"${it.date}","c":${it.conditionWmo},"mn":${it.minC},"mx":${it.maxC},"sr":"${it.sunriseIso}","ss":"${it.sunsetIso}"}"""
+        }
+        val json = """{"city":"${data.locationName.replace("\"", "")}","t":${data.temperatureC},"h":${data.humidity},"c":${data.conditionWmo},"w":${data.windKmh},"wd":${data.windDirectionDeg},"p":${data.pressureHpa},"at":${data.fetchedAtMs},"lat":$lat,"lon":$lon,"daily":[$dailyJson]}"""
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString("data", json)
+            .apply()
+    }
+
+    private fun loadCache(): WeatherData? {
+        val jsonStr = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("data", null) ?: return null
+        return try {
+            val j = JSONObject(jsonStr)
+            if (System.currentTimeMillis() - j.optLong("at") > CACHE_MAX_AGE_MS) return null
+            val daily = ArrayList<DailyForecast>()
+            val arr = j.optJSONArray("daily")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    daily.add(
+                        DailyForecast(
+                            date = o.optString("d"),
+                            conditionWmo = o.optInt("c"),
+                            minC = o.optInt("mn"),
+                            maxC = o.optInt("mx"),
+                            sunriseIso = o.optString("sr"),
+                            sunsetIso = o.optString("ss")
+                        )
+                    )
+                }
+            }
+            WeatherData(
+                locationName = j.optString("city"),
+                temperatureC = j.optInt("t"),
+                humidity = j.optInt("h"),
+                conditionWmo = j.optInt("c"),
+                windKmh = j.optDouble("w"),
+                windDirectionDeg = j.optInt("wd"),
+                pressureHpa = j.optDouble("p"),
+                fetchedAtMs = j.optLong("at"),
+                daily = daily
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+}

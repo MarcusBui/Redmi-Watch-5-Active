@@ -7,19 +7,33 @@ import android.app.Service
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import com.google.protobuf.ByteString
+import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Calendar
+import java.util.Date
 import java.util.GregorianCalendar
+import java.util.Locale
 import java.util.TimeZone
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import nodomain.freeyourgadget.gadgetbridge.proto.xiaomi.XiaomiProto
 import vn.bui.watch5active.R
+import vn.bui.watch5active.activity.ActivityResult
+import vn.bui.watch5active.activity.XiaomiActivityFetcher
+import vn.bui.watch5active.activity.XiaomiActivityFileId
 import vn.bui.watch5active.data.AuthKeyStore
 import vn.bui.watch5active.protocol.SppV2
 import vn.bui.watch5active.protocol.XiaomiAuth
+import vn.bui.watch5active.weather.WeatherData
+import vn.bui.watch5active.weather.WeatherFetcher
+import vn.bui.watch5active.weather.formatIsoWithOffset
+import vn.bui.watch5active.weather.kmhToBeaufort
+import vn.bui.watch5active.weather.wmoDescription
+import vn.bui.watch5active.weather.wmoToXiaomi
 
 /**
  * Foreground service giữ kết nối SPPv2 tới Redmi Watch 5 Active.
@@ -29,11 +43,22 @@ import vn.bui.watch5active.protocol.XiaomiAuth
  *   Weather 10 | Calendar 12 | Schedule 17 | Music 18 | Phonebook 21 | DataUpload 22
  * System subtype: BATTERY 1, DEVICE_INFO 2, CLOCK 3, FIND_WATCH 18,
  *   DEVICE_STATE_GET 78, DEVICE_STATE 79.
- * Health subtype: REALTIME_STATS_START 45, STOP 46, EVENT 47.
+ * Health subtype: ACTIVITY_FETCH_TODAY 1, ACTIVITY_FETCH_PAST 2,
+ *   ACTIVITY_FETCH_REQUEST 3, ACTIVITY_FETCH_ACK 5,
+ *   REALTIME_STATS_START 45, STOP 46, EVENT 47.
+ * Notification subtype: SEND 0, DISMISS 1, SCREEN_ON_GET 6, SCREEN_ON_SET 7,
+ *   ICON_REQUEST 15, ICON_QUERY 16.
+ * Weather subtype: SET_CURRENT 0, UPDATE_DAILY 1, UPDATE_HOURLY 2,
+ *   REQUEST_CONDITIONS 3, GET_LOCATIONS 5.
  *
  * Sau auth thành công, service tự: đồng bộ giờ, hỏi DeviceInfo / pin / trạng
- * thái, rồi bật realtime stats (bước chân, nhịp tim) như XiaomiSystemService
- * + XiaomiHealthService trong Gadgetbridge.
+ * thái, bật realtime stats (bước chân, nhịp tim) như XiaomiSystemService
+ * + XiaomiHealthService trong Gadgetbridge, rồi hỏi danh sách file hoạt
+ * động hôm nay để đồng bộ.
+ *
+ * Tự nối lại: nếu reader thread chết do mất kết nối (đồng hồ ra khỏi tầm
+ * Bluetooth) mà user không bấm Ngắt, service tự thử nối lại mỗi ~20-60s
+ * (backoff nhẹ) cho tới khi nối được hoặc user bấm Ngắt.
  */
 class WatchService : Service() {
 
@@ -41,6 +66,10 @@ class WatchService : Service() {
         const val ACTION_CONNECT = "vn.bui.watch5active.CONNECT"
         const val ACTION_DISCONNECT = "vn.bui.watch5active.DISCONNECT"
         const val ACTION_FIND_WATCH = "vn.bui.watch5active.FIND_WATCH"
+        const val ACTION_FETCH_ACTIVITY = "vn.bui.watch5active.FETCH_ACTIVITY"
+        const val ACTION_SEND_NOTIFICATION = "vn.bui.watch5active.SEND_NOTIFICATION"
+        const val ACTION_DELETE_NOTIFICATION = "vn.bui.watch5active.DELETE_NOTIFICATION"
+        const val ACTION_SEND_WEATHER = "vn.bui.watch5active.SEND_WEATHER"
 
         val status = MutableStateFlow("Chưa kết nối")
         val logLines = MutableStateFlow<List<String>>(emptyList())
@@ -49,14 +78,51 @@ class WatchService : Service() {
         val steps = MutableStateFlow<Int?>(null)
         val heartRate = MutableStateFlow<Int?>(null)
         val isAuthenticated = MutableStateFlow(false)
+        val activitySummary = MutableStateFlow<String?>(null)
+        val lastActivitySync = MutableStateFlow<String?>(null)
+        val weatherStatus = MutableStateFlow<String?>(null)
 
         fun log(line: String) {
             logLines.value = (logLines.value + line).takeLast(200)
         }
     }
 
+    private enum class ConnectResult { STARTED, NO_KEY, NO_DEVICE, FAILED }
+
     private var connection: ClassicConnection? = null
     private var auth: XiaomiAuth? = null
+
+    // Đồng bộ hoạt động (XiaomiActivityFileFetcher.java)
+    private val activityFetcher = XiaomiActivityFetcher(::onLog, ::onActivityResult)
+    private val pendingFileIds = ArrayDeque<ByteArray>()
+    private var fetchingFileId: ByteArray? = null
+
+    // Tự nối lại khi mất kết nối
+    private var userRequestedDisconnect = false
+    private var serviceStopping = false
+    private var reconnectAttempt = 0
+    private val reconnectHandler = Handler(Looper.getMainLooper())
+    private val reconnectRunnable = Runnable {
+        if (serviceStopping || userRequestedDisconnect) return@Runnable
+        if (connection != null || isAuthenticated.value) {
+            // Đã nối lại bằng cách khác (bấm Kết nối tay) thì thôi
+            reconnectAttempt = 0
+            return@Runnable
+        }
+        reconnectAttempt++
+        if (reconnectAttempt == 1 || reconnectAttempt % 5 == 0) {
+            log("Đang thử nối lại lần $reconnectAttempt…")
+        }
+        status.value = "Mất kết nối — đang thử nối lại (lần $reconnectAttempt)…"
+        when (connect(fromReconnect = true)) {
+            ConnectResult.STARTED -> reconnectAttempt = 0
+            ConnectResult.FAILED -> scheduleReconnect()
+            ConnectResult.NO_KEY, ConnectResult.NO_DEVICE -> {
+                log("Không tự nối lại được (chưa có key / chưa pair đồng hồ).")
+                status.value = "Mất kết nối — cần nhập key / pair lại đồng hồ"
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -67,9 +133,32 @@ class WatchService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_CONNECT -> connect()
-            ACTION_DISCONNECT -> disconnect()
+            ACTION_CONNECT -> {
+                userRequestedDisconnect = false
+                connect()
+            }
+            ACTION_DISCONNECT -> disconnect(userInitiated = true)
             ACTION_FIND_WATCH -> sendSystemCommand(18, XiaomiProto.System.newBuilder().setFindDevice(1).build())
+            ACTION_FETCH_ACTIVITY -> fetchActivityToday()
+            ACTION_SEND_WEATHER -> requestWeather(manual = true)
+            ACTION_SEND_NOTIFICATION -> {
+                sendNotificationToWatch(
+                    id = intent.getIntExtra("id", 0),
+                    pkg = intent.getStringExtra("package").orEmpty(),
+                    appName = intent.getStringExtra("appName").orEmpty(),
+                    title = intent.getStringExtra("title").orEmpty(),
+                    body = intent.getStringExtra("body").orEmpty(),
+                    key = intent.getStringExtra("key"),
+                    whenMs = intent.getLongExtra("when", System.currentTimeMillis())
+                )
+            }
+            ACTION_DELETE_NOTIFICATION -> {
+                deleteNotificationOnWatch(
+                    id = intent.getIntExtra("id", 0),
+                    pkg = intent.getStringExtra("package").orEmpty(),
+                    key = intent.getStringExtra("key")
+                )
+            }
         }
         return START_STICKY
     }
@@ -87,41 +176,78 @@ class WatchService : Service() {
             .build()
     }
 
-    private fun connect() {
+    private fun connect(fromReconnect: Boolean = false): ConnectResult {
         // Ngắt kết nối cũ trước (bấm Kết nối 2 lần trước đây tạo 2 socket song song)
-        if (connection != null) disconnect()
+        if (connection != null) disconnect(userInitiated = false)
         val hex = AuthKeyStore(this).getAuthKeyHex()
         if (hex == null) {
-            status.value = "Chưa có auth key — nhập key trong app trước"
-            log("Chưa có auth key. Lấy key từ Mi Fitness theo README rồi nhập vào app.")
-            return
+            if (!fromReconnect) {
+                status.value = "Chưa có auth key — nhập key trong app trước"
+                log("Chưa có auth key. Lấy key từ Mi Fitness theo README rồi nhập vào app.")
+            }
+            return ConnectResult.NO_KEY
         }
         val authKey = try {
             XiaomiAuth.fromHex(hex)
         } catch (e: IllegalArgumentException) {
-            status.value = "Auth key sai định dạng (cần 32 ký tự hex)"
-            log("Auth key sai: ${e.message}")
-            return
+            if (!fromReconnect) {
+                status.value = "Auth key sai định dạng (cần 32 ký tự hex)"
+                log("Auth key sai: ${e.message}")
+            }
+            return ConnectResult.NO_KEY
         }
         auth = authKey
         val adapter = BluetoothAdapter.getDefaultAdapter()
         val device = ClassicConnection.findBondedWatch(adapter)
         if (device == null) {
-            status.value = "Không thấy đồng hồ đã pair — pair trong Cài đặt Bluetooth trước"
-            log("Không thấy thiết bị bonded khớp ^Redmi Watch 5 Active [0-9A-F]{4}$")
-            return
+            if (!fromReconnect) {
+                status.value = "Không thấy đồng hồ đã pair — pair trong Cài đặt Bluetooth trước"
+                log("Không thấy thiết bị bonded khớp ^Redmi Watch 5 Active [0-9A-F]{4}$")
+            }
+            return ConnectResult.NO_DEVICE
         }
         status.value = "Đang nối SPP tới ${device.name}…"
-        try {
-            connection = ClassicConnection(device, ::onPacket, ::onLog).also { it.connect() }
+        return try {
+            connection = ClassicConnection(device, ::onPacket, ::onLog, ::onConnectionLost)
+                .also { it.connect() }
             status.value = "Đã nối SPP, đang mở phiên SPPv2…"
+            ConnectResult.STARTED
         } catch (e: Exception) {
-            status.value = "Nối SPP lỗi: ${e.message}"
+            if (!fromReconnect) {
+                status.value = "Nối SPP lỗi: ${e.message}"
+            }
             log("Nối SPP lỗi: ${e.message}")
+            ConnectResult.FAILED
         }
     }
 
     private fun onLog(line: String) = log(line)
+
+    // ---- Tự nối lại khi mất kết nối ----
+
+    /** Reader thread báo mất kết nối (không phải do bấm Ngắt). */
+    private fun onConnectionLost() {
+        // Đóng hẳn socket cũ để lần nối lại không bị kẹt kênh RFCOMM
+        val old = connection
+        connection = null
+        old?.disconnect()
+        auth = null
+        isAuthenticated.value = false
+        if (serviceStopping || userRequestedDisconnect) return
+        status.value = "Mất kết nối — đang thử nối lại…"
+        log("Mất kết nối Bluetooth. Sẽ tự nối lại khi đồng hồ trong tầm.")
+        reconnectAttempt = 0
+        scheduleReconnect()
+    }
+
+    private fun scheduleReconnect() {
+        reconnectHandler.removeCallbacks(reconnectRunnable)
+        // Backoff nhẹ: 20s, 30s, 40s... tối đa 60s
+        val delayMs = minOf(20_000L + reconnectAttempt * 10_000L, 60_000L)
+        reconnectHandler.postDelayed(reconnectRunnable, delayMs)
+    }
+
+    // ---- Nhận gói tin từ đồng hồ ----
 
     private fun onPacket(packet: SppV2.Decoded) {
         when (packet) {
@@ -131,6 +257,22 @@ class WatchService : Service() {
             }
             is SppV2.Decoded.Data -> {
                 log("Nhận Data: kênh=${packet.channel} opcode=${packet.opcode} ${packet.payload.size} byte")
+                if (packet.channel == SppV2.Channel.Activity) {
+                    // File hoạt động (kênh 5) cũng mã hoá như protobuf khi opcode=2
+                    // (XiaomiSppPacketV2.DataPacket.getPayloadBytes).
+                    val plain = try {
+                        if (packet.opcode == SppV2.OPCODE_SEND_ENCRYPTED) {
+                            auth?.decryptV2(packet.payload) ?: return
+                        } else {
+                            packet.payload
+                        }
+                    } catch (e: Exception) {
+                        log("Giải mã gói Activity lỗi: ${e.message}")
+                        return
+                    }
+                    activityFetcher.addChunk(plain)
+                    return
+                }
                 if (packet.channel != SppV2.Channel.ProtobufCommand) {
                     log("Gói Data kênh ${packet.channel}, opcode=${packet.opcode} — chưa xử lý")
                     return
@@ -166,7 +308,7 @@ class WatchService : Service() {
                         if (reply == null) {
                             status.value = "Auth thất bại — sai auth key"
                             log("HMAC đồng hồ không khớp. Kiểm tra lại auth key.")
-                            disconnect()
+                            disconnect(userInitiated = false)
                         } else {
                             sendProtobuf(reply)
                         }
@@ -206,11 +348,63 @@ class WatchService : Service() {
                     }
                 }
             }
-            8 -> { // Health
-                if (cmd.subtype == 47 && cmd.hasHealth()) { // REALTIME_STATS_EVENT
-                    val rt = cmd.health.realTimeStats
-                    if (rt.hasSteps()) steps.value = rt.steps
-                    if (rt.hasHeartRate()) heartRate.value = rt.heartRate
+            7 -> { // Notification — XiaomiNotificationService.java
+                when (cmd.subtype) {
+                    1 -> { // CMD_NOTIFICATION_DISMISS: đồng hồ tắt thông báo
+                        log("Đồng hồ đã tắt ${cmd.notification.notificationDismiss.notificationIdCount} thông báo")
+                    }
+                    6 -> { // CMD_SCREEN_ON_ON_NOTIFICATIONS_GET — trả lời: bật màn hình
+                        sendProtobuf(
+                            XiaomiProto.Command.newBuilder().setType(7).setSubtype(7)
+                                .setNotification(
+                                    XiaomiProto.Notification.newBuilder()
+                                        .setScreenOnOnNotifications(true)
+                                ).build()
+                        )
+                        log("Đồng hồ hỏi 'bật màn hình khi có thông báo' — đã trả lời: bật")
+                    }
+                    15 -> { // CMD_NOTIFICATION_ICON_REQUEST — xin ảnh icon
+                        log("Đồng hồ hỏi ảnh icon thông báo — chưa hỗ trợ tải ảnh icon lên đồng hồ")
+                    }
+                    16 -> { // CMD_NOTIFICATION_ICON_QUERY — hỏi có icon cho package nào
+                        val pkg = cmd.notification.notificationIconQuery.getPackage()
+                        log("Đồng hồ hỏi icon của $pkg — trả lời có icon (chưa tải ảnh bitmap)")
+                        sendProtobuf(
+                            XiaomiProto.Command.newBuilder().setType(7).setSubtype(15)
+                                .setNotification(
+                                    XiaomiProto.Notification.newBuilder()
+                                        .setNotificationIconReply(
+                                            XiaomiProto.NotificationIconPackage.newBuilder()
+                                                .setPackage(pkg)
+                                        )
+                                ).build()
+                        )
+                    }
+                    else -> log("Command thông báo subtype=${cmd.subtype} — chưa xử lý")
+                }
+            }
+            8 -> { // Health — XiaomiHealthService.java
+                when (cmd.subtype) {
+                    1, 2 -> handleActivityFetchResponse(cmd.health.activityRequestFileIds.toByteArray())
+                    47 -> { // REALTIME_STATS_EVENT
+                        if (cmd.hasHealth()) {
+                            val rt = cmd.health.realTimeStats
+                            if (rt.hasSteps()) steps.value = rt.steps
+                            if (rt.hasHeartRate()) heartRate.value = rt.heartRate
+                        }
+                    }
+                    else -> log("Command Health subtype=${cmd.subtype} — chưa xử lý")
+                }
+            }
+            10 -> { // Weather — XiaomiWeatherService.java
+                when (cmd.subtype) {
+                    3 -> requestWeather(manual = false) // CMD_REQUEST_CONDITIONS_FOR_LOCATION
+                    0, 1, 2 -> log(
+                        "Đồng hồ đã nhận thời tiết (subtype=${cmd.subtype}, " +
+                            "status=${if (cmd.hasStatus()) cmd.status else "?"})"
+                    )
+                    5 -> log("Đồng hồ hỏi danh sách vị trí thời tiết — chưa hỗ trợ nhiều vị trí")
+                    else -> log("Command thời tiết subtype=${cmd.subtype} — chưa xử lý")
                 }
             }
             else -> log("Command type=${cmd.type} subtype=${cmd.subtype} — chưa xử lý")
@@ -227,6 +421,8 @@ class WatchService : Service() {
             XiaomiProto.Command.newBuilder().setType(8).setSubtype(45).build()
         )
         status.value = "Đã kết nối Redmi Watch 5 Active"
+        // Hỏi luôn file hoạt động hôm nay để đồng bộ
+        fetchActivityToday()
     }
 
     private fun setCurrentTime() {
@@ -288,7 +484,9 @@ class WatchService : Service() {
         conn.write(bytes)
     }
 
-    private fun disconnect() {
+    private fun disconnect(userInitiated: Boolean = true) {
+        userRequestedDisconnect = userInitiated
+        reconnectHandler.removeCallbacks(reconnectRunnable)
         connection?.disconnect()
         connection = null
         auth = null
@@ -297,7 +495,298 @@ class WatchService : Service() {
     }
 
     override fun onDestroy() {
-        disconnect()
+        serviceStopping = true
+        disconnect(userInitiated = true)
         super.onDestroy()
+    }
+
+    // ---- Thông báo: điện thoại -> đồng hồ (XiaomiNotificationService.java) ----
+
+    /**
+     * Gửi 1 thông báo lên đồng hồ: Command type 7 subtype 0, bọc
+     * Notification > Notification2 > Notification3 {package, appName, title,
+     * body, timestamp "yyyyMMdd'T'HHmmss", id, key, openOnPhone}.
+     * Chỉ gửi khi đã xác thực.
+     */
+    private fun sendNotificationToWatch(
+        id: Int,
+        pkg: String,
+        appName: String,
+        title: String,
+        body: String,
+        key: String?,
+        whenMs: Long
+    ) {
+        if (!isAuthenticated.value) {
+            log("Chưa xác thực — bỏ qua thông báo từ ${appName.ifEmpty { pkg }}")
+            return
+        }
+        val timestamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.ROOT).format(Date(whenMs))
+        val notification3 = XiaomiProto.Notification3.newBuilder()
+            .setId(id)
+            .setUnknown4("")
+            .setTimestamp(timestamp)
+            .setPackage(pkg)
+            .setTitle(title.ifEmpty { appName })
+            .setBody(body)
+            .setAppName(appName.ifEmpty { "UNKNOWN" })
+        if (key != null) {
+            notification3.setKey(key)
+            notification3.setOpenOnPhone(true)
+        }
+        val cmd = XiaomiProto.Command.newBuilder()
+            .setType(7)
+            .setSubtype(0) // CMD_NOTIFICATION_SEND
+            .setNotification(
+                XiaomiProto.Notification.newBuilder()
+                    .setNotification2(
+                        XiaomiProto.Notification2.newBuilder()
+                            .setNotification3(notification3)
+                    )
+            )
+            .build()
+        sendProtobuf(cmd)
+        log("Đã gửi thông báo lên đồng hồ: $appName — $title")
+    }
+
+    /** Báo đồng hồ tắt 1 thông báo (type 7 subtype 1). */
+    private fun deleteNotificationOnWatch(id: Int, pkg: String, key: String?) {
+        if (!isAuthenticated.value) return
+        val notificationId = XiaomiProto.NotificationId.newBuilder()
+            .setId(id)
+            .setPackage(pkg)
+        if (key != null) notificationId.setKey(key)
+        val cmd = XiaomiProto.Command.newBuilder()
+            .setType(7)
+            .setSubtype(1) // CMD_NOTIFICATION_DISMISS
+            .setNotification(
+                XiaomiProto.Notification.newBuilder()
+                    .setNotificationDismiss(
+                        XiaomiProto.NotificationDismiss.newBuilder()
+                            .addNotificationId(notificationId)
+                    )
+            )
+            .build()
+        sendProtobuf(cmd)
+        log("Đã báo đồng hồ tắt thông báo #$id")
+    }
+
+    // ---- Hoạt động: đồng bộ file từ đồng hồ (XiaomiHealthService.java) ----
+
+    /** Hỏi đồng hồ danh sách file hoạt động hôm nay (type 8 subtype 1). */
+    fun fetchActivityToday() {
+        if (!isAuthenticated.value) {
+            log("Chưa xác thực — chưa đồng bộ hoạt động được")
+            return
+        }
+        sendProtobuf(
+            XiaomiProto.Command.newBuilder().setType(8).setSubtype(1)
+                .setHealth(
+                    XiaomiProto.Health.newBuilder().setActivitySyncRequestToday(
+                        XiaomiProto.ActivitySyncRequestToday.newBuilder().setUnknown1(0)
+                    )
+                ).build()
+        )
+        log("Đang hỏi đồng hồ danh sách file hoạt động hôm nay…")
+    }
+
+    /** Đồng hồ trả về các fileId (mỗi cái 7 byte) — xin từng file một. */
+    private fun handleActivityFetchResponse(recordIds: ByteArray) {
+        if (recordIds.isEmpty()) {
+            log("Đồng hồ báo không có file hoạt động mới")
+            return
+        }
+        if (recordIds.size % 7 != 0) {
+            log("Danh sách file hoạt động dài ${recordIds.size} byte, không chia hết cho 7 — bỏ qua")
+            return
+        }
+        var offset = 0
+        var count = 0
+        while (offset < recordIds.size) {
+            pendingFileIds.addLast(recordIds.copyOfRange(offset, offset + 7))
+            offset += 7
+            count++
+        }
+        log("Đồng hồ báo có $count file hoạt động — đang tải…")
+        requestNextActivityFile()
+    }
+
+    private fun requestNextActivityFile() {
+        if (!isAuthenticated.value) return
+        val id = pendingFileIds.pollFirst() ?: return
+        fetchingFileId = id
+        log("Đang xin file hoạt động: ${XiaomiActivityFileId.from(id)}")
+        sendProtobuf(
+            XiaomiProto.Command.newBuilder().setType(8).setSubtype(3)
+                .setHealth(
+                    XiaomiProto.Health.newBuilder()
+                        .setActivityRequestFileIds(ByteString.copyFrom(id))
+                ).build()
+        )
+    }
+
+    /** File đã gom đủ chunk + parse xong — cập nhật UI, ack, xin file tiếp. */
+    private fun onActivityResult(result: ActivityResult) {
+        when (result) {
+            is ActivityResult.DailySummary -> {
+                activitySummary.value =
+                    "Hoạt động ${formatDate(result.date)}: ${result.steps} bước • " +
+                        "${result.calories} kcal • nhịp tim TB ${result.hrAvg} " +
+                        "(nghỉ ${result.hrResting}, cao ${result.hrMax})"
+                lastActivitySync.value = "Đồng bộ lúc ${timeNow()}"
+                log(
+                    "Tóm tắt ngày ${formatDate(result.date)}: ${result.steps} bước, " +
+                        "${result.calories} kcal, nhịp tim TB ${result.hrAvg}"
+                )
+                if (isToday(result.date)) steps.value = result.steps
+            }
+            is ActivityResult.DailyDetails -> {
+                val hrPart = result.avgHr?.let { " • nhịp tim TB $it (cao ${result.maxHr})" } ?: ""
+                activitySummary.value =
+                    "Chi tiết ${formatDate(result.date)}: ${result.minutes} phút • " +
+                        "${result.totalSteps} bước$hrPart"
+                lastActivitySync.value = "Đồng bộ lúc ${timeNow()}"
+                log(
+                    "Chi tiết ngày ${formatDate(result.date)}: ${result.minutes} phút, " +
+                        "${result.totalSteps} bước$hrPart"
+                )
+                if (isToday(result.date)) steps.value = result.totalSteps
+            }
+            is ActivityResult.Unsupported -> {
+                log("File hoạt động ${result.fileId} chưa có parser — chỉ ghi nhận đã nhận (${result.size} byte)")
+            }
+        }
+        // Ack file vừa nhận (subtype 5) rồi xin file tiếp theo trong hàng đợi
+        val doneId = fetchingFileId
+        fetchingFileId = null
+        if (doneId != null) {
+            sendProtobuf(
+                XiaomiProto.Command.newBuilder().setType(8).setSubtype(5)
+                    .setHealth(
+                        XiaomiProto.Health.newBuilder()
+                            .setActivitySyncAckFileIds(ByteString.copyFrom(doneId))
+                    ).build()
+            )
+        }
+        requestNextActivityFile()
+    }
+
+    // ---- Thời tiết: đồng hồ hỏi -> trả Open-Meteo (XiaomiWeatherService.java) ----
+
+    private fun requestWeather(manual: Boolean) {
+        if (!isAuthenticated.value) {
+            log("Chưa xác thực — chưa gửi được thời tiết")
+            return
+        }
+        log(
+            if (manual) "Đang lấy thời tiết để gửi lên đồng hồ…"
+            else "Đồng hồ hỏi thời tiết — đang lấy dữ liệu Open-Meteo…"
+        )
+        weatherStatus.value = "Đang lấy thời tiết…"
+        Thread {
+            val data = try {
+                WeatherFetcher(this).fetch()
+            } catch (e: Exception) {
+                log("Lấy thời tiết lỗi: ${e.javaClass.simpleName}: ${e.message}")
+                null
+            }
+            if (data == null) {
+                weatherStatus.value = "Không lấy được thời tiết (kiểm tra mạng / quyền vị trí)"
+                log("Không lấy được thời tiết — kiểm tra mạng và quyền vị trí.")
+                return@Thread
+            }
+            try {
+                sendProtobuf(buildCurrentWeatherCommand(data))
+                sendProtobuf(buildDailyForecastCommand(data))
+                weatherStatus.value =
+                    "${data.locationName}: ${data.temperatureC}°C, " +
+                        "${wmoDescription(data.conditionWmo)} — cập nhật ${timeNow()}"
+                log(
+                    "Đã gửi thời tiết lên đồng hồ: ${data.locationName} " +
+                        "${data.temperatureC}°C, ${wmoDescription(data.conditionWmo)}"
+                )
+            } catch (e: Exception) {
+                log("Gửi thời tiết lỗi: ${e.message}")
+            }
+        }.start()
+    }
+
+    private fun weatherMetadata(data: WeatherData): XiaomiProto.WeatherMetadata {
+        // Gadgetbridge dùng key giả "accu:<hash>" vì Open-Meteo không có key
+        val locationKey = "accu:${(data.locationName.hashCode() and Int.MAX_VALUE) % 1000000}"
+        return XiaomiProto.WeatherMetadata.newBuilder()
+            .setPublicationTimestamp(formatIsoWithOffset(System.currentTimeMillis()))
+            .setCityName("")
+            .setLocationName(data.locationName)
+            .setLocationKey(locationKey)
+            .setIsCurrentLocation(true)
+            .build()
+    }
+
+    private fun unitValue(value: Int, unit: String): XiaomiProto.WeatherUnitValue =
+        XiaomiProto.WeatherUnitValue.newBuilder().setUnit(unit).setValue(value).build()
+
+    /** Command type 10 subtype 0 — thời tiết hiện tại. */
+    private fun buildCurrentWeatherCommand(data: WeatherData): XiaomiProto.Command {
+        val current = XiaomiProto.WeatherCurrent.newBuilder()
+            .setMetadata(weatherMetadata(data))
+            .setWeatherCondition(wmoToXiaomi(data.conditionWmo))
+            .setTemperature(unitValue(data.temperatureC, "℃"))
+            .setHumidity(unitValue(data.humidity, "%"))
+            // Gadgetbridge: value = Beaufort, unit = hướng gió (độ)
+            .setWind(unitValue(kmhToBeaufort(data.windKmh), data.windDirectionDeg.toString()))
+            .setAqi(unitValue(0, "Unknown"))
+            .setWarning(XiaomiProto.WeatherWarnings.newBuilder())
+            .setPressure(data.pressureHpa.toFloat() * 100f)
+        return XiaomiProto.Command.newBuilder()
+            .setType(10)
+            .setSubtype(0)
+            .setWeather(XiaomiProto.Weather.newBuilder().setCurrent(current))
+            .build()
+    }
+
+    /** Command type 10 subtype 1 — dự báo ngày (tối đa 6 ngày). */
+    private fun buildDailyForecastCommand(data: WeatherData): XiaomiProto.Command {
+        val entries = XiaomiProto.ForecastEntries.newBuilder()
+        for (day in data.daily) {
+            val condition = wmoToXiaomi(day.conditionWmo)
+            entries.addEntry(
+                XiaomiProto.ForecastEntry.newBuilder()
+                    .setAqi(unitValue(0, "Unknown"))
+                    .setConditionRange(
+                        XiaomiProto.WeatherRange.newBuilder().setFrom(condition).setTo(condition)
+                    )
+                    .setTemperatureRange(
+                        XiaomiProto.WeatherRange.newBuilder().setFrom(day.minC).setTo(day.maxC)
+                    )
+                    .setTemperatureSymbol("℃")
+                    .setSunriseSunset(
+                        XiaomiProto.WeatherSunriseSunset.newBuilder()
+                            .setSunrise(day.sunriseIso)
+                            .setSunset(day.sunsetIso)
+                    )
+            )
+        }
+        val forecast = XiaomiProto.WeatherForecast.newBuilder()
+            .setMetadata(weatherMetadata(data))
+            .setEntries(entries)
+        return XiaomiProto.Command.newBuilder()
+            .setType(10)
+            .setSubtype(1)
+            .setWeather(XiaomiProto.Weather.newBuilder().setForecast(forecast))
+            .build()
+    }
+
+    private fun formatDate(date: Date): String =
+        SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(date)
+
+    private fun timeNow(): String =
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+
+    private fun isToday(date: Date): Boolean {
+        val now = Calendar.getInstance()
+        val cal = Calendar.getInstance().apply { time = date }
+        return now.get(Calendar.YEAR) == cal.get(Calendar.YEAR) &&
+            now.get(Calendar.DAY_OF_YEAR) == cal.get(Calendar.DAY_OF_YEAR)
     }
 }
