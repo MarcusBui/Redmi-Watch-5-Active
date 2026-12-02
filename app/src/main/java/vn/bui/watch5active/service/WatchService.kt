@@ -9,11 +9,14 @@ import android.app.Service
 import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import com.google.protobuf.ByteString
 import java.text.SimpleDateFormat
@@ -126,6 +129,13 @@ class WatchService : Service() {
     private var userRequestedDisconnect = false
     private var serviceStopping = false
     private var reconnectAttempt = 0
+
+    // Cuộc gọi đến hiện lên đồng hồ (CallHandler): receiver đăng ký động,
+    // chỉ sống khi service chạy.
+    private var callReceiver: CallHandler? = null
+    @Volatile
+    private var callShowingOnWatch = false
+    private var callPermissionWarned = false
     private val reconnectHandler = Handler(Looper.getMainLooper())
     private val reconnectRunnable = Runnable {
         if (serviceStopping || userRequestedDisconnect) return@Runnable
@@ -154,6 +164,23 @@ class WatchService : Service() {
     override fun onCreate() {
         super.onCreate()
         startForeground(1, foregroundNotification("Đang chờ kết nối đồng hồ"))
+        // Nghe trạng thái cuộc gọi để hiện lên đồng hồ (CallHandler).
+        if (callReceiver == null) {
+            val receiver = CallHandler(::onPhoneStateChanged)
+            callReceiver = receiver
+            try {
+                val filter = IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    registerReceiver(receiver, filter)
+                }
+            } catch (e: Exception) {
+                callReceiver = null
+                log("Đăng ký nghe cuộc gọi lỗi: ${e.message}")
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -398,6 +425,62 @@ class WatchService : Service() {
                     1 -> { // CMD_NOTIFICATION_DISMISS: đồng hồ tắt thông báo
                         log("Đồng hồ đã tắt ${cmd.notification.notificationDismiss.notificationIdCount} thông báo")
                     }
+                    2 -> { // CMD_CALL_REJECT: đồng hồ bấm Từ chối cuộc gọi
+                        try {
+                            val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                            if (tm == null) {
+                                log("Từ chối cuộc gọi lỗi: không lấy được TelecomManager")
+                            } else if (tm.endCall()) {
+                                log("Đồng hồ bấm Từ chối cuộc gọi")
+                            } else {
+                                log("Từ chối cuộc gọi không thành công (không có cuộc gọi đang đổ chuông?)")
+                            }
+                        } catch (e: SecurityException) {
+                            log("Từ chối cuộc gọi cần quyền trả lời cuộc gọi — bật quyền điện thoại cho app")
+                        } catch (e: Exception) {
+                            log("Từ chối cuộc gọi lỗi: ${e.message}")
+                        }
+                    }
+                    3 -> { // Tạm đoán là Nghe (Gadgetbridge KHÔNG xác nhận;
+                        // subtype 3/4 không được xử lý ở đó, 3 chỉ được đoán là "Nghe")
+                        try {
+                            val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                            if (tm == null) {
+                                log("Nghe máy lỗi: không lấy được TelecomManager")
+                            } else {
+                                // CHƯA XÁC NHẬN: subtype 3 chỉ được đoán là "Nghe";
+                                // cần kiểm chứng trên đồng hồ thật — nếu bấm Nghe
+                                // mà không nghe máy được thì báo lại.
+                                tm.acceptRingingCall()
+                                log("Đồng hồ bấm Nghe (subtype 3, tạm đoán) — đã nghe máy")
+                            }
+                        } catch (e: SecurityException) {
+                            log("Nghe máy cần quyền trả lời cuộc gọi — bật quyền điện thoại cho app")
+                        } catch (e: Exception) {
+                            log("Nghe máy lỗi: ${e.message}")
+                        }
+                    }
+                    4 -> { // Chưa rõ lệnh gì — chỉ ghi log, không làm gì
+                        log("Đồng hồ gửi subtype 4 lúc có cuộc gọi (chưa rõ lệnh gì), chưa xử lý")
+                    }
+                    5 -> { // CMD_CALL_IGNORE: đồng hồ bấm Bỏ qua (tắt chuông)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                            try {
+                                val tm = getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
+                                tm?.silenceRinger()
+                                log("Đồng hồ bấm Bỏ qua (tắt chuông)")
+                            } catch (e: SecurityException) {
+                                log("Tắt chuông cần quyền trả lời cuộc gọi — bật quyền điện thoại cho app")
+                            } catch (e: Exception) {
+                                log("Tắt chuông lỗi: ${e.message}")
+                            }
+                        } else {
+                            log("Đồng hồ bấm Bỏ qua (tắt chuông) — máy Android quá cũ, không hỗ trợ")
+                        }
+                    }
+                    13 -> { // Trả lời nhanh bằng SMS — chưa hỗ trợ ở bản này
+                        log("Đồng hồ trả lời nhanh bằng SMS — chưa hỗ trợ ở bản này")
+                    }
                     8 -> { // CMD_OPEN_ON_PHONE: bấm "Mở trên điện thoại" trên đồng hồ
                         handleOpenOnPhone(cmd.notification.openOnPhone)
                     }
@@ -542,12 +625,21 @@ class WatchService : Service() {
         connection = null
         auth = null
         isAuthenticated.value = false
+        callShowingOnWatch = false
         status.value = "Đã ngắt kết nối"
         updateForeground("Đã ngắt kết nối")
     }
 
     override fun onDestroy() {
         serviceStopping = true
+        callReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {
+            }
+            callReceiver = null
+        }
+        callShowingOnWatch = false
         disconnect(userInitiated = true)
         super.onDestroy()
     }
@@ -914,6 +1006,104 @@ class WatchService : Service() {
             .build()
         sendProtobuf(cmd)
         log("Đã báo đồng hồ tắt thông báo #$id")
+    }
+
+    // ---- Cuộc gọi đến hiện lên đồng hồ (XiaomiNotificationService.java) ----
+
+    /**
+     * Trạng thái cuộc gọi đổi (từ CallHandler): RINGING thì hiện cuộc gọi
+     * lên đồng hồ, OFFHOOK (nghe máy trên điện thoại) / IDLE (kết thúc,
+     * nhỡ) thì tắt màn hình cuộc gọi trên đồng hồ.
+     */
+    private fun onPhoneStateChanged(state: String, number: String?) {
+        when (state) {
+            TelephonyManager.EXTRA_STATE_RINGING -> {
+                if (!CallHandler.hasCallPermission(this)) {
+                    if (!callPermissionWarned) {
+                        callPermissionWarned = true
+                        log("Chưa cấp quyền điện thoại cho app nên cuộc gọi đến sẽ không hiện lên đồng hồ — bật quyền trong Cài đặt")
+                    }
+                    return
+                }
+                if (callShowingOnWatch) return // đã hiện rồi, khỏi gửi lại
+                // Tra tên người gọi trên thread nền (theo mẫu Thread trong service này).
+                Thread {
+                    val name = number?.takeIf { it.isNotEmpty() }
+                        ?.let { CallHandler.lookupCallerName(this, it) }
+                    sendCallToWatch(number, name)
+                }.start()
+            }
+            TelephonyManager.EXTRA_STATE_OFFHOOK,
+            TelephonyManager.EXTRA_STATE_IDLE -> {
+                if (callShowingOnWatch) {
+                    callShowingOnWatch = false
+                    dismissCallOnWatch()
+                }
+            }
+        }
+    }
+
+    /**
+     * Gửi cuộc gọi đến lên đồng hồ: Command type 7 subtype 0, bọc
+     * Notification3 {id=0, isCall=true, repliesAllowed=false,
+     * package/appName="phone", title=tên người gọi (hoặc "?"),
+     * body=số điện thoại (hoặc "?")}. Chỉ gửi khi đã xác thực.
+     * Cuộc gọi đi không gửi gì.
+     */
+    private fun sendCallToWatch(number: String?, callerName: String?) {
+        if (!isAuthenticated.value) {
+            log("Chưa xác thực — cuộc gọi đến sẽ không hiện lên đồng hồ")
+            return
+        }
+        val timestamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.ROOT)
+            .format(Date(System.currentTimeMillis()))
+        val notification3 = XiaomiProto.Notification3.newBuilder()
+            .setId(0)
+            .setUnknown4("")
+            .setIsCall(true)
+            .setRepliesAllowed(false)
+            .setPackage("phone")
+            .setAppName("phone")
+            .setTitle(callerName?.ifEmpty { null } ?: "?")
+            .setBody(number?.ifEmpty { null } ?: "?")
+            .setTimestamp(timestamp)
+            .build()
+        val cmd = XiaomiProto.Command.newBuilder()
+            .setType(7)
+            .setSubtype(0) // CMD_NOTIFICATION_SEND
+            .setNotification(
+                XiaomiProto.Notification.newBuilder()
+                    .setNotification2(
+                        XiaomiProto.Notification2.newBuilder()
+                            .setNotification3(notification3)
+                    )
+            )
+            .build()
+        sendProtobuf(cmd)
+        callShowingOnWatch = true
+        log("Cuộc gọi đến: ${callerName ?: number ?: "?"} — đã hiện lên đồng hồ")
+    }
+
+    /** Tắt màn hình cuộc gọi trên đồng hồ (type 7 subtype 1, id=0, package="phone"). */
+    private fun dismissCallOnWatch() {
+        if (!isAuthenticated.value) return
+        val notificationId = XiaomiProto.NotificationId.newBuilder()
+            .setId(0)
+            .setPackage("phone")
+            .build()
+        val cmd = XiaomiProto.Command.newBuilder()
+            .setType(7)
+            .setSubtype(1) // CMD_NOTIFICATION_DISMISS
+            .setNotification(
+                XiaomiProto.Notification.newBuilder()
+                    .setNotificationDismiss(
+                        XiaomiProto.NotificationDismiss.newBuilder()
+                            .addNotificationId(notificationId)
+                    )
+            )
+            .build()
+        sendProtobuf(cmd)
+        log("Cuộc gọi đã kết thúc — đã tắt màn hình cuộc gọi trên đồng hồ")
     }
 
     // ---- Hoạt động: đồng bộ file từ đồng hồ (XiaomiHealthService.java) ----

@@ -20,6 +20,11 @@
     <!-- Mở app từ đồng hồ khi máy đang khóa: thông báo toàn màn hình
          (Android 14+ user phải bật trong Cài đặt, app có nút dẫn tới đó) -->
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- Cuộc gọi đến hiện lên đồng hồ: nghe/từ chối/tắt chuông (không gửi SMS) -->
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
 
     <uses-feature android:name="android.hardware.bluetooth" android:required="true" />
 

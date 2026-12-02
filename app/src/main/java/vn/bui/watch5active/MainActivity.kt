@@ -94,6 +94,13 @@ class MainActivity : ComponentActivity() {
         // Vị trí (vị trí gần đúng cũng đủ) để lấy thời tiết gửi lên đồng hồ
         perms += Manifest.permission.ACCESS_FINE_LOCATION
         perms += Manifest.permission.ACCESS_COARSE_LOCATION
+        // Cuộc gọi đến hiện lên đồng hồ: trạng thái cuộc gọi + số gọi đến + tên trong danh bạ
+        perms += Manifest.permission.READ_PHONE_STATE
+        perms += Manifest.permission.READ_CALL_LOG
+        perms += Manifest.permission.READ_CONTACTS
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            perms += Manifest.permission.ANSWER_PHONE_CALLS
+        }
         val missing = perms.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
