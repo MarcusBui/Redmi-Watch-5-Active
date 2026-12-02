@@ -3,15 +3,20 @@ package vn.bui.watch5active.weather
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Criteria
 import android.location.Geocoder
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 
 /**
@@ -122,21 +127,56 @@ fun formatIsoWithOffset(timeMs: Long): String {
     return StringBuilder(s).insert(22, ':').toString()
 }
 
-class WeatherFetcher(private val context: Context) {
+class WeatherFetcher(
+    private val context: Context,
+    private val onLog: (String) -> Unit = {}
+) {
 
     companion object {
         private const val PREFS = "weather_cache"
         private const val CACHE_MAX_AGE_MS = 3 * 60 * 60 * 1000L // 3 giờ
+        // Vị trí mặc định khi máy hoàn toàn không lấy được vị trí (máy tính
+        // bảng chỉ có Wi-Fi, chưa từng định vị): nhà user ở Cà Mau.
+        private const val DEFAULT_LAT = 9.176
+        private const val DEFAULT_LON = 105.152
     }
 
-    /** Chạy trên thread nền — lấy vị trí, gọi Open-Meteo, cache lại. */
+    /**
+     * Chạy trên thread nền — lấy vị trí, gọi Open-Meteo, cache lại.
+     *
+     * Sửa lỗi 02/12/2026: bản trước chỉ đọc vị trí lưu sẵn (last-known).
+     * Trên máy chưa từng định vị (vd máy tính bảng Wi-Fi) thì last-known
+     * luôn null nên bấm gửi thời tiết chỉ báo "không lấy được" mà log
+     * không nói rõ vì sao. Giờ: last-known -> xin vị trí mới (15 giây)
+     * -> vị trí lần trước -> mặc định Cà Mau, mỗi bước đều ghi log.
+     */
     fun fetch(): WeatherData? {
-        val location = lastKnownLocation()
+        var location = lastKnownLocation()
+        if (location != null) {
+            onLog("Dùng vị trí lưu sẵn (${location.latitude}, ${location.longitude})")
+        } else {
+            onLog("Không có vị trí lưu sẵn — đang xin vị trí mới (tối đa 15 giây)…")
+            location = freshLocation()
+            if (location != null) {
+                onLog("Lấy được vị trí mới (${location.latitude}, ${location.longitude})")
+            }
+        }
         if (location == null) {
-            // Không có vị trí mới: thử dùng cache (vị trí + thời tiết cũ)
-            val cached = loadCache()
-            if (cached != null) return cached
-            return null
+            val saved = savedLatLon()
+            if (saved != null) {
+                onLog("Không lấy được vị trí — dùng vị trí lần trước (${saved.first}, ${saved.second})")
+                location = Location("saved").apply {
+                    latitude = saved.first
+                    longitude = saved.second
+                }
+            }
+        }
+        if (location == null) {
+            onLog("Không lấy được vị trí — dùng vị trí mặc định Cà Mau")
+            location = Location("default").apply {
+                latitude = DEFAULT_LAT
+                longitude = DEFAULT_LON
+            }
         }
         val city = cityName(location.latitude, location.longitude)
         return try {
@@ -146,19 +186,28 @@ class WeatherFetcher(private val context: Context) {
                 data
             } else {
                 // Mạng trả lỗi: dùng cache còn hạn thay vì trả null
+                onLog("Open-Meteo không trả dữ liệu — dùng thời tiết đã lưu (nếu còn hạn)")
                 loadCache()
             }
         } catch (e: Exception) {
+            onLog("Lấy thời tiết lỗi mạng: ${e.javaClass.simpleName}: ${e.message}")
             loadCache()
         }
     }
 
-    private fun lastKnownLocation(): Location? {
+    private fun hasLocationPermission(): Boolean {
         val fine = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
         val coarse = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
-        if (!fine && !coarse) return null
+        return fine || coarse
+    }
+
+    private fun lastKnownLocation(): Location? {
+        if (!hasLocationPermission()) {
+            onLog("Chưa cấp quyền vị trí cho app")
+            return null
+        }
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
         val candidates = listOfNotNull(
             runCatching { lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) }.getOrNull(),
@@ -168,6 +217,39 @@ class WeatherFetcher(private val context: Context) {
         // Vị trí mới nhất; bỏ vị trí quá cũ (> 1 ngày) vì có thể là vị trí giả
         return candidates.maxByOrNull { it.time }
             ?.takeIf { System.currentTimeMillis() - it.time < 24 * 60 * 60 * 1000L }
+    }
+
+    /** Xin 1 vị trí mới từ hệ thống, chờ tối đa timeoutMs. */
+    private fun freshLocation(timeoutMs: Long = 15_000): Location? {
+        if (!hasLocationPermission()) return null
+        val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return null
+        val latch = CountDownLatch(1)
+        var result: Location? = null
+        val listener = LocationListener { loc ->
+            if (result == null) result = loc
+            latch.countDown()
+        }
+        try {
+            val criteria = Criteria().apply {
+                accuracy = Criteria.ACCURACY_COARSE
+                powerRequirement = Criteria.POWER_LOW
+            }
+            lm.requestSingleUpdate(criteria, listener, Looper.getMainLooper())
+        } catch (e: Exception) {
+            onLog("Xin vị trí mới lỗi: ${e.javaClass.simpleName}: ${e.message}")
+            return null
+        }
+        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        lm.removeUpdates(listener)
+        if (result == null) onLog("Hết 15 giây vẫn không có vị trí mới (GPS/Wi-Fi chưa định vị được)")
+        return result
+    }
+
+    /** Vĩ độ/kinh độ lần lấy thời tiết trước (kể cả khi thời tiết đã hết hạn). */
+    private fun savedLatLon(): Pair<Double, Double>? {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!prefs.contains("lat") || !prefs.contains("lon")) return null
+        return prefs.getFloat("lat", 0f).toDouble() to prefs.getFloat("lon", 0f).toDouble()
     }
 
     @Suppress("DEPRECATION")
@@ -194,7 +276,10 @@ class WeatherFetcher(private val context: Context) {
             requestMethod = "GET"
         }
         try {
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
+                onLog("Open-Meteo trả HTTP ${conn.responseCode}")
+                return null
+            }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
             return parse(body, city)
         } finally {
@@ -261,6 +346,8 @@ class WeatherFetcher(private val context: Context) {
         val json = """{"city":"${data.locationName.replace("\"", "")}","t":${data.temperatureC},"h":${data.humidity},"c":${data.conditionWmo},"w":${data.windKmh},"wd":${data.windDirectionDeg},"p":${data.pressureHpa},"at":${data.fetchedAtMs},"lat":$lat,"lon":$lon,"daily":[$dailyJson]}"""
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("data", json)
+            .putFloat("lat", lat.toFloat())
+            .putFloat("lon", lon.toFloat())
             .apply()
     }
 

@@ -97,6 +97,10 @@ class WatchService : Service() {
     private val pendingFileIds = ArrayDeque<ByteArray>()
     private var fetchingFileId: ByteArray? = null
 
+    // id thông báo -> package, để xử lý "Mở trên điện thoại" (subtype 8):
+    // đồng hồ chỉ gửi lại id, package trong gói tin có thể bị cắt ngắn.
+    private val notificationPackages = mutableMapOf<Int, String>()
+
     // Tự nối lại khi mất kết nối
     private var userRequestedDisconnect = false
     private var serviceStopping = false
@@ -176,6 +180,17 @@ class WatchService : Service() {
             .build()
     }
 
+    /**
+     * Cập nhật chữ trên thông báo treo (foreground notification). Thông báo
+     * này Android bắt buộc phải hiện khi service chạy nền — nhờ nó service
+     * mới không bị hệ thống giết, kết nối Bluetooth mới giữ được. Trước đây
+     * nó cứ ghi "Đang chờ kết nối đồng hồ" dù đã nối xong.
+     */
+    private fun updateForeground(text: String) {
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        nm.notify(1, foregroundNotification(text))
+    }
+
     private fun connect(fromReconnect: Boolean = false): ConnectResult {
         // Ngắt kết nối cũ trước (bấm Kết nối 2 lần trước đây tạo 2 socket song song)
         if (connection != null) disconnect(userInitiated = false)
@@ -236,6 +251,7 @@ class WatchService : Service() {
         if (serviceStopping || userRequestedDisconnect) return
         status.value = "Mất kết nối — đang thử nối lại…"
         log("Mất kết nối Bluetooth. Sẽ tự nối lại khi đồng hồ trong tầm.")
+        updateForeground("Mất kết nối — đang thử nối lại…")
         reconnectAttempt = 0
         scheduleReconnect()
     }
@@ -353,6 +369,12 @@ class WatchService : Service() {
                     1 -> { // CMD_NOTIFICATION_DISMISS: đồng hồ tắt thông báo
                         log("Đồng hồ đã tắt ${cmd.notification.notificationDismiss.notificationIdCount} thông báo")
                     }
+                    8 -> { // CMD_OPEN_ON_PHONE: bấm "Mở trên điện thoại" trên đồng hồ
+                        val nid = cmd.notification.openOnPhone
+                        val pkg = notificationPackages[nid.id] ?: nid.`package`
+                        log("Đồng hồ bấm 'Mở trên điện thoại' (${pkg.ifEmpty { "?" }} #${nid.id})")
+                        openAppOnPhone(pkg)
+                    }
                     6 -> { // CMD_SCREEN_ON_ON_NOTIFICATIONS_GET — trả lời: bật màn hình
                         sendProtobuf(
                             XiaomiProto.Command.newBuilder().setType(7).setSubtype(7)
@@ -421,6 +443,7 @@ class WatchService : Service() {
             XiaomiProto.Command.newBuilder().setType(8).setSubtype(45).build()
         )
         status.value = "Đã kết nối Redmi Watch 5 Active"
+        updateForeground("Đã kết nối Redmi Watch 5 Active")
         // Hỏi luôn file hoạt động hôm nay để đồng bộ
         fetchActivityToday()
     }
@@ -492,6 +515,7 @@ class WatchService : Service() {
         auth = null
         isAuthenticated.value = false
         status.value = "Đã ngắt kết nối"
+        updateForeground("Đã ngắt kết nối")
     }
 
     override fun onDestroy() {
@@ -521,6 +545,7 @@ class WatchService : Service() {
             log("Chưa xác thực — bỏ qua thông báo từ ${appName.ifEmpty { pkg }}")
             return
         }
+        notificationPackages[id] = pkg
         val timestamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.ROOT).format(Date(whenMs))
         val notification3 = XiaomiProto.Notification3.newBuilder()
             .setId(id)
@@ -547,6 +572,31 @@ class WatchService : Service() {
             .build()
         sendProtobuf(cmd)
         log("Đã gửi thông báo lên đồng hồ: $appName — $title")
+    }
+
+    /** Mở app gốc của 1 thông báo trên điện thoại (khi bấm "Mở trên điện thoại" trên đồng hồ). */
+    private fun openAppOnPhone(pkg: String) {
+        try {
+            val intent = if (pkg.isNotEmpty()) {
+                packageManager.getLaunchIntentForPackage(pkg)
+            } else {
+                null
+            }
+            if (intent != null) {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(intent)
+                log("Đã mở $pkg trên điện thoại")
+            } else {
+                // Không rõ app nào (hoặc app đó không mở được): mở lại app companion
+                val self = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (self != null) startActivity(self)
+                log("Không mở được app ${pkg.ifEmpty { "?" }} — đã mở lại Watch 5 Active")
+            }
+        } catch (e: Exception) {
+            log("Mở app trên điện thoại lỗi: ${e.message}")
+        }
     }
 
     /** Báo đồng hồ tắt 1 thông báo (type 7 subtype 1). */
@@ -685,7 +735,7 @@ class WatchService : Service() {
         weatherStatus.value = "Đang lấy thời tiết…"
         Thread {
             val data = try {
-                WeatherFetcher(this).fetch()
+                WeatherFetcher(this, ::onLog).fetch()
             } catch (e: Exception) {
                 log("Lấy thời tiết lỗi: ${e.javaClass.simpleName}: ${e.message}")
                 null
