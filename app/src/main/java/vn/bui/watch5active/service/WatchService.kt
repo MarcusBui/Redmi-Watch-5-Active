@@ -3,8 +3,10 @@ package vn.bui.watch5active.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.bluetooth.BluetoothAdapter
+import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.Handler
@@ -47,7 +49,8 @@ import vn.bui.watch5active.weather.wmoToXiaomi
  *   ACTIVITY_FETCH_REQUEST 3, ACTIVITY_FETCH_ACK 5,
  *   REALTIME_STATS_START 45, STOP 46, EVENT 47.
  * Notification subtype: SEND 0, DISMISS 1, SCREEN_ON_GET 6, SCREEN_ON_SET 7,
- *   ICON_REQUEST 15, ICON_QUERY 16.
+ *   OPEN_ON_PHONE 8, ICON_REQUEST 15, ICON_QUERY 16.
+ * DataUpload subtype: UPLOAD_START 0 (type 50 = icon thông báo).
  * Weather subtype: SET_CURRENT 0, UPDATE_DAILY 1, UPDATE_HOURLY 2,
  *   REQUEST_CONDITIONS 3, GET_LOCATIONS 5.
  *
@@ -97,9 +100,21 @@ class WatchService : Service() {
     private val pendingFileIds = ArrayDeque<ByteArray>()
     private var fetchingFileId: ByteArray? = null
 
-    // id thông báo -> package, để xử lý "Mở trên điện thoại" (subtype 8):
-    // đồng hồ chỉ gửi lại id, package trong gói tin có thể bị cắt ngắn.
-    private val notificationPackages = mutableMapOf<Int, String>()
+    // Icon thông báo + tải dữ liệu lên đồng hồ (XiaomiNotificationService.java
+    // + XiaomiDataUploadService.java trong Gadgetbridge).
+    private val iconUploader = XiaomiDataUpload(::sendProtobuf, ::sendDataChunk, ::onLog)
+    private val iconHandler = NotificationIconHandler(this, ::sendProtobuf, iconUploader, ::onLog)
+
+    // "Mở trên điện thoại" (subtype 8) — key "package|id" (sbn.id chỉ duy
+    // nhất trong từng app, dùng mình id sẽ đụng nhau giữa các app):
+    //   notificationIntents: contentIntent gốc của thông báo (mở đúng
+    //     thông báo, như Gadgetbridge NotificationListener.ACTION_OPEN).
+    //   notificationPackages: package đầy đủ của thông báo đó (tên package
+    //     đồng hồ gửi lại có thể bị cắt ngắn).
+    // Map package còn được lưu bền vào SharedPreferences để service khởi
+    // động lại vẫn mở được app (PendingIntent thì không lưu bền được).
+    private val notificationIntents = mutableMapOf<String, PendingIntent>()
+    private val notificationPackages = mutableMapOf<String, String>()
 
     // Tự nối lại khi mất kết nối
     private var userRequestedDisconnect = false
@@ -146,6 +161,13 @@ class WatchService : Service() {
             ACTION_FETCH_ACTIVITY -> fetchActivityToday()
             ACTION_SEND_WEATHER -> requestWeather(manual = true)
             ACTION_SEND_NOTIFICATION -> {
+                // contentIntent là Parcelable — đọc theo đúng API từng phiên bản
+                val contentIntent: PendingIntent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra("contentIntent", PendingIntent::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra("contentIntent")
+                }
                 sendNotificationToWatch(
                     id = intent.getIntExtra("id", 0),
                     pkg = intent.getStringExtra("package").orEmpty(),
@@ -153,7 +175,8 @@ class WatchService : Service() {
                     title = intent.getStringExtra("title").orEmpty(),
                     body = intent.getStringExtra("body").orEmpty(),
                     key = intent.getStringExtra("key"),
-                    whenMs = intent.getLongExtra("when", System.currentTimeMillis())
+                    whenMs = intent.getLongExtra("when", System.currentTimeMillis()),
+                    contentIntent = contentIntent
                 )
             }
             ACTION_DELETE_NOTIFICATION -> {
@@ -370,10 +393,7 @@ class WatchService : Service() {
                         log("Đồng hồ đã tắt ${cmd.notification.notificationDismiss.notificationIdCount} thông báo")
                     }
                     8 -> { // CMD_OPEN_ON_PHONE: bấm "Mở trên điện thoại" trên đồng hồ
-                        val nid = cmd.notification.openOnPhone
-                        val pkg = notificationPackages[nid.id] ?: nid.`package`
-                        log("Đồng hồ bấm 'Mở trên điện thoại' (${pkg.ifEmpty { "?" }} #${nid.id})")
-                        openAppOnPhone(pkg)
+                        handleOpenOnPhone(cmd.notification.openOnPhone)
                     }
                     6 -> { // CMD_SCREEN_ON_ON_NOTIFICATIONS_GET — trả lời: bật màn hình
                         sendProtobuf(
@@ -386,21 +406,10 @@ class WatchService : Service() {
                         log("Đồng hồ hỏi 'bật màn hình khi có thông báo' — đã trả lời: bật")
                     }
                     15 -> { // CMD_NOTIFICATION_ICON_REQUEST — xin ảnh icon
-                        log("Đồng hồ hỏi ảnh icon thông báo — chưa hỗ trợ tải ảnh icon lên đồng hồ")
+                        iconHandler.handleIconRequest(cmd.notification.notificationIconRequest)
                     }
                     16 -> { // CMD_NOTIFICATION_ICON_QUERY — hỏi có icon cho package nào
-                        val pkg = cmd.notification.notificationIconQuery.getPackage()
-                        log("Đồng hồ hỏi icon của $pkg — trả lời có icon (chưa tải ảnh bitmap)")
-                        sendProtobuf(
-                            XiaomiProto.Command.newBuilder().setType(7).setSubtype(15)
-                                .setNotification(
-                                    XiaomiProto.Notification.newBuilder()
-                                        .setNotificationIconReply(
-                                            XiaomiProto.NotificationIconPackage.newBuilder()
-                                                .setPackage(pkg)
-                                        )
-                                ).build()
-                        )
+                        iconHandler.handleIconQuery(cmd.notification.notificationIconQuery.getPackage())
                     }
                     else -> log("Command thông báo subtype=${cmd.subtype} — chưa xử lý")
                 }
@@ -428,6 +437,9 @@ class WatchService : Service() {
                     5 -> log("Đồng hồ hỏi danh sách vị trí thời tiết — chưa hỗ trợ nhiều vị trí")
                     else -> log("Command thời tiết subtype=${cmd.subtype} — chưa xử lý")
                 }
+            }
+            22 -> { // DataUpload — ack bắt đầu tải icon (XiaomiDataUploadService.java)
+                iconUploader.handleCommand(cmd)
             }
             else -> log("Command type=${cmd.type} subtype=${cmd.subtype} — chưa xử lý")
         }
@@ -507,6 +519,16 @@ class WatchService : Service() {
         conn.write(bytes)
     }
 
+    /**
+     * Gửi 1 chunk dữ liệu lên kênh Data (SPPv2 channel 2, plaintext) — dùng
+     * cho DataUpload (XiaomiDataUploadService.java: sendDataChunk).
+     */
+    private fun sendDataChunk(chunk: ByteArray) {
+        val conn = connection ?: return
+        val bytes = SppV2.dataPacket(SppV2.Channel.Data, conn.nextSequence(), chunk) { it }
+        conn.write(bytes)
+    }
+
     private fun disconnect(userInitiated: Boolean = true) {
         userRequestedDisconnect = userInitiated
         reconnectHandler.removeCallbacks(reconnectRunnable)
@@ -539,13 +561,20 @@ class WatchService : Service() {
         title: String,
         body: String,
         key: String?,
-        whenMs: Long
+        whenMs: Long,
+        contentIntent: PendingIntent? = null
     ) {
         if (!isAuthenticated.value) {
             log("Chưa xác thực — bỏ qua thông báo từ ${appName.ifEmpty { pkg }}")
             return
         }
-        notificationPackages[id] = pkg
+        // Lưu lại để "Mở trên điện thoại" mở đúng thông báo gốc (key
+        // "package|id" vì id chỉ duy nhất trong từng app).
+        val mapKey = "$pkg|$id"
+        notificationPackages[mapKey] = pkg
+        if (contentIntent != null) notificationIntents[mapKey] = contentIntent
+        persistNotificationMapping(pkg, id)
+        iconHandler.onNotificationSent(pkg)
         val timestamp = SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.ROOT).format(Date(whenMs))
         val notification3 = XiaomiProto.Notification3.newBuilder()
             .setId(id)
@@ -574,6 +603,104 @@ class WatchService : Service() {
         log("Đã gửi thông báo lên đồng hồ: $appName — $title")
     }
 
+    /**
+     * Bấm "Mở trên điện thoại" trên đồng hồ (type 7 subtype 8,
+     * CMD_OPEN_ON_PHONE) — thử lần lượt cho tới khi mở được:
+     *   1. Cách của Gadgetbridge (NotificationListener.ACTION_OPEN): tìm
+     *      thông báo đang hoạt động và gọi contentIntent.send().
+     *   2. PendingIntent đã lưu lúc nhận thông báo.
+     *   3. Mở app gốc theo package (launch intent).
+     *   4. Mở lại app companion.
+     * Mỗi bước thất bại đều ghi log rõ lý do, thay vì im lặng như trước.
+     */
+    private fun handleOpenOnPhone(nid: XiaomiProto.NotificationId) {
+        val watchPkg = nid.`package`
+        val id = nid.id
+        log("Đồng hồ bấm 'Mở trên điện thoại' (${watchPkg.ifEmpty { "?" }} #$id)")
+        val fullPkg = resolveFullPackage(watchPkg, id)
+        // 1. Thông báo đang hoạt động (không cần lưu trữ gì trước)
+        if (fullPkg.isNotEmpty() && WatchNotificationListener.openLiveNotification(fullPkg, id)) {
+            log("Đã mở thông báo gốc trên điện thoại")
+            return
+        }
+        // 2. PendingIntent đã lưu lúc nhận thông báo
+        val pi = notificationIntents["$fullPkg|$id"]
+        if (pi != null) {
+            try {
+                pi.send()
+                log("Đã mở thông báo gốc trên điện thoại")
+                return
+            } catch (e: PendingIntent.CanceledException) {
+                log("Thông báo gốc đã hết hạn — mở app thay thế")
+            } catch (e: Exception) {
+                log("Mở thông báo gốc lỗi (${e.javaClass.simpleName}) — mở app thay thế")
+            }
+        } else {
+            log("Không còn thông báo gốc để mở (đã tắt hoặc app khởi động lại) — mở app thay thế")
+        }
+        // 3 + 4. Mở app gốc, rồi tới app companion
+        openAppOnPhone(fullPkg)
+    }
+
+    /**
+     * Tìm package đầy đủ từ tên đồng hồ gửi (có thể bị cắt ngắn) + id:
+     * map bộ nhớ trước (khớp tiền tố), rồi tới SharedPreferences (còn lại
+     * sau khi service khởi động lại). Trả về tên gốc nếu không khớp được.
+     */
+    private fun resolveFullPackage(watchPkg: String, id: Int): String {
+        val suffix = "|$id"
+        if (watchPkg.isNotEmpty()) {
+            notificationPackages.entries.firstOrNull { (k, _) ->
+                k.endsWith(suffix) && k.substringBeforeLast("|").startsWith(watchPkg)
+            }?.value?.let { return it }
+            lookupPersistedPackage(watchPkg, id)?.let { return it }
+        } else {
+            notificationPackages.entries.firstOrNull { (k, _) -> k.endsWith(suffix) }
+                ?.value?.let { return it }
+            persistedNotificationEntries().firstOrNull { it.endsWith(suffix) }
+                ?.substringBeforeLast("|")?.let { return it }
+        }
+        return watchPkg
+    }
+
+    private fun persistedNotificationEntries(): Set<String> =
+        getSharedPreferences("notif_map", Context.MODE_PRIVATE)
+            .getStringSet("entries", emptySet()) ?: emptySet()
+
+    private fun lookupPersistedPackage(watchPkg: String, id: Int): String? {
+        val suffix = "|$id"
+        val entries = persistedNotificationEntries()
+        entries.firstOrNull {
+            it.endsWith(suffix) && it.substringBeforeLast("|").startsWith(watchPkg)
+        }?.substringBeforeLast("|")?.let { return it }
+        return null
+    }
+
+    private fun persistNotificationMapping(pkg: String, id: Int) {
+        if (pkg.isEmpty()) return
+        try {
+            val prefs = getSharedPreferences("notif_map", Context.MODE_PRIVATE)
+            val entries = persistedNotificationEntries().toMutableSet()
+            entries.add("$pkg|$id")
+            // Giữ tối đa 128 mục cho gọn
+            while (entries.size > 128) entries.remove(entries.first())
+            prefs.edit().putStringSet("entries", entries).apply()
+        } catch (_: Exception) {
+            // Lưu bền thất bại thì map bộ nhớ vẫn còn — chỉ mất sau khởi động lại
+        }
+    }
+
+    private fun removeNotificationMapping(pkg: String, id: Int) {
+        try {
+            val prefs = getSharedPreferences("notif_map", Context.MODE_PRIVATE)
+            val entries = persistedNotificationEntries().toMutableSet()
+            if (entries.remove("$pkg|$id")) {
+                prefs.edit().putStringSet("entries", entries).apply()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     /** Mở app gốc của 1 thông báo trên điện thoại (khi bấm "Mở trên điện thoại" trên đồng hồ). */
     private fun openAppOnPhone(pkg: String) {
         try {
@@ -594,6 +721,9 @@ class WatchService : Service() {
                 if (self != null) startActivity(self)
                 log("Không mở được app ${pkg.ifEmpty { "?" }} — đã mở lại Watch 5 Active")
             }
+        } catch (e: SecurityException) {
+            // Điện thoại đang khóa / hệ thống chặn mở app từ nền
+            log("Hệ thống chặn mở app lúc này (máy đang khóa?) — mở khóa điện thoại rồi bấm lại trên đồng hồ")
         } catch (e: Exception) {
             log("Mở app trên điện thoại lỗi: ${e.message}")
         }
@@ -601,6 +731,9 @@ class WatchService : Service() {
 
     /** Báo đồng hồ tắt 1 thông báo (type 7 subtype 1). */
     private fun deleteNotificationOnWatch(id: Int, pkg: String, key: String?) {
+        notificationIntents.remove("$pkg|$id")
+        notificationPackages.remove("$pkg|$id")
+        removeNotificationMapping(pkg, id)
         if (!isAuthenticated.value) return
         val notificationId = XiaomiProto.NotificationId.newBuilder()
             .setId(id)

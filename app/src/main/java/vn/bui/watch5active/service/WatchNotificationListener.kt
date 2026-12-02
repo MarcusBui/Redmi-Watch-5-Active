@@ -1,5 +1,6 @@
 package vn.bui.watch5active.service
 
+import android.app.PendingIntent
 import android.content.Intent
 import android.os.Build
 import android.service.notification.NotificationListenerService
@@ -11,13 +12,68 @@ import android.service.notification.StatusBarNotification
  *
  * Listener chỉ chuyển tiếp qua Intent tới WatchService — việc build protobuf
  * và kiểm tra "đã xác thực chưa" nằm ở WatchService.sendNotificationToWatch,
- * để không gửi sai định dạng lên đồng hồ.
+ * để không gửi sai định dạng lên đồng hồ. Kèm theo mỗi thông báo là
+ * contentIntent gốc (để đồng hồ bấm "Mở trên điện thoại" thì mở đúng
+ * thông báo đó, không phải chỉ mở app chung chung).
  *
  * Cần bật "Quyền đọc thông báo" cho app trong Cài đặt Android
  * (Settings > Ứng dụng > Watch 5 Active > Thông báo > cho phép đọc thông báo),
  * nếu không hệ thống sẽ không gọi listener này.
  */
 class WatchNotificationListener : NotificationListenerService() {
+
+    companion object {
+        @Volatile
+        private var instance: WatchNotificationListener? = null
+
+        /**
+         * Mở thông báo đang hoạt động theo đúng cách Gadgetbridge làm
+         * (NotificationListener.ACTION_OPEN): tìm StatusBarNotification khớp
+         * package + id trong danh sách đang hoạt động rồi gọi
+         * contentIntent.send(). Cách này không cần lưu trữ gì trước nên vẫn
+         * chạy được dù WatchService đã khởi động lại. Trả false nếu không
+         * tìm thấy thông báo hoặc intent đã hết hạn.
+         */
+        fun openLiveNotification(pkg: String, id: Int): Boolean {
+            val listener = instance ?: return false
+            val sbns = try {
+                listener.activeNotifications
+            } catch (_: Exception) {
+                return false
+            } ?: return false
+            val sbn = sbns.firstOrNull { it.packageName == pkg && it.id == id } ?: return false
+            val pi = sbn.notification?.contentIntent ?: return false
+            return try {
+                pi.send()
+                true
+            } catch (_: PendingIntent.CanceledException) {
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
+
+    override fun onDestroy() {
+        if (instance == this) instance = null
+        super.onDestroy()
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        instance = this
+    }
+
+    override fun onListenerDisconnected() {
+        if (instance == this) instance = null
+        super.onListenerDisconnected()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val sbn = sbn ?: return
         if (sbn.packageName == packageName) return
@@ -42,6 +98,9 @@ class WatchNotificationListener : NotificationListenerService() {
             .putExtra("body", text)
             .putExtra("key", sbn.key)
             .putExtra("when", sbn.postTime)
+            // contentIntent gốc của thông báo (Parcelable) — để khi đồng hồ
+            // bấm "Mở trên điện thoại" thì mở đúng thông báo đó.
+            .putExtra("contentIntent", sbn.notification.contentIntent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
         } else {
