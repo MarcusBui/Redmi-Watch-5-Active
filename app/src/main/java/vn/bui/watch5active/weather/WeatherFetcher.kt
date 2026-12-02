@@ -269,7 +269,7 @@ class WeatherFetcher(
     private fun fetchFromNetwork(lat: Double, lon: Double, city: String): WeatherData? {
         val urlStr = "https://api.open-meteo.com/v1/forecast" +
             "?latitude=$lat&longitude=$lon" +
-            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure_msl" +
+            "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,wind_direction_10m,surface_pressure" +
             "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset" +
             "&forecast_days=6&timezone=auto"
         // Ghi lại URL đầy đủ để chẩn đoán: mở link này trên trình duyệt sẽ
@@ -353,7 +353,7 @@ class WeatherFetcher(
             conditionWmo = current.optInt("weather_code"),
             windKmh = current.optDouble("wind_speed_10m"),
             windDirectionDeg = current.optInt("wind_direction_10m"),
-            pressureHpa = current.optDouble("surface_pressure_msl"),
+            pressureHpa = current.optDouble("surface_pressure"),
             fetchedAtMs = System.currentTimeMillis(),
             daily = daily
         )

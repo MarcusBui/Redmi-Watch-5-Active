@@ -1,5 +1,6 @@
 package vn.bui.watch5active.service
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.google.protobuf.ByteString
 import java.text.SimpleDateFormat
@@ -617,10 +619,15 @@ class WatchService : Service() {
         val watchPkg = nid.`package`
         val id = nid.id
         log("Đồng hồ bấm 'Mở trên điện thoại' (${watchPkg.ifEmpty { "?" }} #$id)")
+        // Bật sáng màn hình trước khi mở: lúc bấm trên đồng hồ, điện thoại
+        // thường đang tắt màn hình trong túi; gửi PendingIntent lúc đó thì
+        // hệ thống chặn mở app từ nền trong im lặng — pi.send() không ném
+        // lỗi nên log cũ báo "đã mở" dù thực tế không mở gì (02/12/2026).
+        wakeScreenForOpen()
         val fullPkg = resolveFullPackage(watchPkg, id)
         // 1. Thông báo đang hoạt động (không cần lưu trữ gì trước)
         if (fullPkg.isNotEmpty() && WatchNotificationListener.openLiveNotification(fullPkg, id)) {
-            log("Đã mở thông báo gốc trên điện thoại")
+            logOpenResult()
             return
         }
         // 2. PendingIntent đã lưu lúc nhận thông báo
@@ -628,7 +635,7 @@ class WatchService : Service() {
         if (pi != null) {
             try {
                 pi.send()
-                log("Đã mở thông báo gốc trên điện thoại")
+                logOpenResult()
                 return
             } catch (e: PendingIntent.CanceledException) {
                 log("Thông báo gốc đã hết hạn — mở app thay thế")
@@ -640,6 +647,41 @@ class WatchService : Service() {
         }
         // 3 + 4. Mở app gốc, rồi tới app companion
         openAppOnPhone(fullPkg)
+    }
+
+    /**
+     * Bật sáng màn hình (nếu đang tắt) để lệnh mở app đi qua được: Android
+     * chặn mở activity từ nền khi màn hình tắt mà không báo lỗi gì.
+     * WakeLock có timeout 10 giây nên tự nhả, không cần giữ tay.
+     */
+    @Suppress("DEPRECATION")
+    private fun wakeScreenForOpen() {
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            if (pm.isInteractive) return
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "Watch5Active:OpenOnPhone"
+            )
+            wl.acquire(10_000)
+            // Chờ màn hình sáng hẳn rồi mới gửi lệnh mở.
+            Thread.sleep(500)
+        } catch (_: Exception) {
+            // Không bật được màn hình thì vẫn thử mở như cũ.
+        }
+    }
+
+    /**
+     * Ghi log trung thực sau khi gửi lệnh mở: nếu máy đang khóa màn hình thì
+     * app chỉ hiện sau khi user mở khóa, nên báo rõ thay vì nói "đã mở".
+     */
+    private fun logOpenResult() {
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (km?.isKeyguardLocked == true) {
+            log("Đã gửi lệnh mở — điện thoại đang khóa màn hình, mở khóa để xem thông báo")
+        } else {
+            log("Đã mở thông báo gốc trên điện thoại")
+        }
     }
 
     /**
