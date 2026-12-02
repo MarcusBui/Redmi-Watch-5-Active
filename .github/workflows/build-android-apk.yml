@@ -1,0 +1,34 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: temurin
+      # Dùng setup-gradle thay cho ./gradlew để không phụ thuộc file
+      # gradle-wrapper.jar (file nhị phân, không đẩy được qua GitHub MCP).
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "8.7"
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - name: Run unit tests (SPPv2)
+        run: gradle testDebugUnitTest --no-daemon
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: watch5active-android-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
