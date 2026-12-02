@@ -1,6 +1,7 @@
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
     id("com.google.protobuf")
 }
 
@@ -39,10 +40,8 @@ android {
         compose = true
     }
 
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.7.8"
-    }
-
+    // Kotlin 2.0: Compose Compiler là Gradle plugin riêng (khai ở trên),
+    // không dùng composeOptions.kotlinCompilerExtensionVersion nữa.
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
