@@ -57,7 +57,8 @@ protobuf {
     generateProtoTasks {
         all().forEach { task ->
             task.builtins {
-                id("java")
+                // Kotlin DSL: dùng create(), không phải id() — id() chỉ có trong Groovy DSL
+                create("java")
             }
         }
     }
