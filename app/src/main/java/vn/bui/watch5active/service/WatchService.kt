@@ -58,7 +58,7 @@ import vn.bui.watch5active.weather.wmoToXiaomi
  *   OPEN_ON_PHONE 8, ICON_REQUEST 15, ICON_QUERY 16.
  * DataUpload subtype: UPLOAD_START 0 (type 50 = icon thông báo).
  * Weather subtype: SET_CURRENT 0, UPDATE_DAILY 1, UPDATE_HOURLY 2,
- *   REQUEST_CONDITIONS 3, GET_LOCATIONS 5.
+ *   REQUEST_CONDITIONS 3, GET_LOCATIONS 5, SET_LOCATIONS 6.
  *
  * Sau auth thành công, service tự: đồng bộ giờ, hỏi DeviceInfo / pin / trạng
  * thái, bật realtime stats (bước chân, nhịp tim) như XiaomiSystemService
@@ -130,6 +130,13 @@ class WatchService : Service() {
     private var userRequestedDisconnect = false
     private var serviceStopping = false
     private var reconnectAttempt = 0
+
+    // Đếm gói Data nhận được để chỉ log tóm tắt mỗi phút (trước đây mỗi
+    // gói log 1 dòng "Nhận Data" nên log 200 dòng toàn gói tin, đẩy mất
+    // các dòng thời tiết/BLE có ý nghĩa). Chỉ reader thread chạm vào 2
+    // biến này nên không cần đồng bộ thêm.
+    private var dataPacketCount = 0
+    private var dataPacketWindowStartMs = 0L
 
     // Cuộc gọi đến hiện lên đồng hồ (CallHandler): receiver đăng ký động,
     // chỉ sống khi service chạy.
@@ -305,6 +312,8 @@ class WatchService : Service() {
         old?.disconnect()
         auth = null
         isAuthenticated.value = false
+        dataPacketCount = 0
+        dataPacketWindowStartMs = 0L
         if (serviceStopping || userRequestedDisconnect) return
         status.value = "Mất kết nối — đang thử nối lại…"
         log("Mất kết nối Bluetooth. Sẽ tự nối lại khi đồng hồ trong tầm.")
@@ -329,7 +338,16 @@ class WatchService : Service() {
                 sendProtobuf(auth?.buildNonceCommand() ?: return)
             }
             is SppV2.Decoded.Data -> {
-                log("Nhận Data: kênh=${packet.channel} opcode=${packet.opcode} ${packet.payload.size} byte")
+                // Không log từng gói nữa: chỉ tóm tắt mỗi phút, kẻo log 200
+                // dòng toàn "Nhận Data" đẩy mất dòng thời tiết/BLE.
+                dataPacketCount++
+                val nowMs = System.currentTimeMillis()
+                if (dataPacketWindowStartMs == 0L) dataPacketWindowStartMs = nowMs
+                if (nowMs - dataPacketWindowStartMs >= 60_000L) {
+                    log("Đã nhận $dataPacketCount gói dữ liệu từ đồng hồ trong 1 phút qua")
+                    dataPacketCount = 0
+                    dataPacketWindowStartMs = nowMs
+                }
                 if (packet.channel == SppV2.Channel.Activity) {
                     // File hoạt động (kênh 5) cũng mã hoá như protobuf khi opcode=2
                     // (XiaomiSppPacketV2.DataPacket.getPayloadBytes).
@@ -525,6 +543,10 @@ class WatchService : Service() {
                             "status=${if (cmd.hasStatus()) cmd.status else "?"})"
                     )
                     5 -> sendWeatherLocations() // CMD_GET_LOCATIONS — đồng hồ mở app thời tiết thì hỏi danh sách vị trí trước
+                    6 -> log( // CMD_SET_LOCATIONS ack — đồng hồ xác nhận đã nhận danh sách vị trí gửi chủ động
+                        "Đồng hồ đã nhận danh sách vị trí thời tiết (subtype 6, " +
+                            "status=${if (cmd.hasStatus()) cmd.status else "?"})"
+                    )
                     else -> log("Command thời tiết subtype=${cmd.subtype} — chưa xử lý")
                 }
             }
@@ -544,6 +566,11 @@ class WatchService : Service() {
         sendProtobuf(
             XiaomiProto.Command.newBuilder().setType(8).setSubtype(45).build()
         )
+        // Gửi trước danh sách vị trí thời tiết (subtype 6, CMD_SET_LOCATIONS):
+        // đồng hồ có thể không hề hỏi subtype 5 khi mở app thời tiết nên
+        // mới báo "bật cập nhật thời tiết trên thiết bị" — gửi chủ động
+        // ngay sau khi xác thực để đồng hồ có sẵn 1 vị trí.
+        sendWeatherLocations(6)
         status.value = "Đã kết nối Redmi Watch 5 Active"
         updateForeground("Đã kết nối Redmi Watch 5 Active")
         // Hỏi luôn file hoạt động hôm nay để đồng bộ
@@ -626,6 +653,8 @@ class WatchService : Service() {
         connection = null
         auth = null
         isAuthenticated.value = false
+        dataPacketCount = 0
+        dataPacketWindowStartMs = 0L
         callShowingOnWatch = false
         status.value = "Đã ngắt kết nối"
         updateForeground("Đã ngắt kết nối")
@@ -1248,18 +1277,20 @@ class WatchService : Service() {
     }
 
     /**
-     * Trả lời danh sách vị trí thời tiết (type 10 subtype 5).
-     * Đồng hồ mở app thời tiết thì hỏi danh sách vị trí trước; trước đây
-     * chỉ ghi log mà không trả lời nên đồng hồ báo "bật cập nhật thời tiết".
-     * Trả đúng subtype 5 với Weather.locations — theo XiaomiWeatherService.java
-     * (Gadgetbridge master): CMD_GET_LOCATIONS = 5, và phía đồng hồ trả lời
-     * yêu cầu này cũng bằng subtype 5 kèm locations (onWeatherLocationsReceived
-     * đọc cmd.getWeather().getLocations()); CMD_SET_LOCATIONS = 6 chỉ dùng
-     * khi điện thoại chủ động đặt lại danh sách. Proto xiaomi.proto:745 cũng
-     * ghi locations = "response to 10, 5 (get location list)".
-     * Chỉ có 1 vị trí: tên vị trí lần lấy thời tiết trước, chưa có thì Cà Mau.
+     * Gửi danh sách vị trí thời tiết (type 10).
+     * [subtype] = 5 (CMD_GET_LOCATIONS) để trả lời khi đồng hồ hỏi (mở app
+     * thời tiết thì hỏi danh sách vị trí trước); = 6 (CMD_SET_LOCATIONS)
+     * để điện thoại chủ động đặt danh sách — dùng sau khi xác thực vì
+     * đồng hồ có thể không hề hỏi subtype 5 mà vẫn báo "bật cập nhật
+     * thời tiết". Theo XiaomiWeatherService.java (Gadgetbridge master):
+     * CMD_GET_LOCATIONS = 5, CMD_SET_LOCATIONS = 6; phía đồng hồ trả lời
+     * yêu cầu subtype 5 cũng bằng subtype 5 kèm locations
+     * (onWeatherLocationsReceived đọc cmd.getWeather().getLocations()).
+     * Proto xiaomi.proto:745 cũng ghi locations = "response to 10, 5
+     * (get location list)". Chỉ có 1 vị trí: tên vị trí lần lấy thời
+     * tiết trước, chưa có thì Cà Mau.
      */
-    private fun sendWeatherLocations() {
+    private fun sendWeatherLocations(subtype: Int = 5) {
         if (!isAuthenticated.value) {
             log("Chưa xác thực — chưa gửi được danh sách vị trí thời tiết")
             return
@@ -1274,11 +1305,14 @@ class WatchService : Service() {
         sendProtobuf(
             XiaomiProto.Command.newBuilder()
                 .setType(10)
-                .setSubtype(5) // CMD_GET_LOCATIONS — trả lời đúng subtype nó hỏi
+                .setSubtype(subtype)
                 .setWeather(XiaomiProto.Weather.newBuilder().setLocations(locations))
                 .build()
         )
-        log("Đã gửi danh sách vị trí thời tiết (1 vị trí: $name)")
+        log(
+            if (subtype == 6) "Đã gửi danh sách vị trí thời tiết (chủ động, subtype 6): $name"
+            else "Đã gửi danh sách vị trí thời tiết (1 vị trí: $name)"
+        )
     }
 
     private fun weatherMetadata(data: WeatherData): XiaomiProto.WeatherMetadata {
