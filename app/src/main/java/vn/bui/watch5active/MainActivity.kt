@@ -5,8 +5,10 @@ import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -28,13 +30,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import vn.bui.watch5active.data.AuthKeyStore
 import vn.bui.watch5active.service.BleGattScanner
 import vn.bui.watch5active.service.WatchNotificationListener
@@ -52,9 +58,22 @@ class MainActivity : ComponentActivity() {
     private var notifAccessEnabled by mutableStateOf(false)
     private var fullScreenAllowed by mutableStateOf(true)
 
+    // Auth key + thông báo lưu — để ở mức activity vì callback nhập key từ
+    // file (registerForActivityResult) cần cập nhật được chúng từ ngoài Composable.
+    private var authKeyState by mutableStateOf("")
+    private var savedMsgState by mutableStateOf("")
+
+    // Nhập auth key từ file (log Mi Fitness / JSON / file text có key 32 hex).
+    private val keyFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) importAuthKeyFromFile(uri) // user hủy picker thì im lặng
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestPermissions()
+        authKeyState = AuthKeyStore(this).getAuthKeyHex() ?: ""
         bleScanner = BleGattScanner(this)
         setContent { WatchScreen() }
     }
@@ -126,6 +145,124 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Nhập auth key từ file user chọn (log Mi Fitness, file JSON, file text).
+     * Đọc tối đa 8 MB qua Storage Access Framework nên không cần quyền đọc bộ nhớ.
+     */
+    private fun importAuthKeyFromFile(uri: Uri) {
+        val displayName = try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (_: Exception) {
+            null
+        } ?: uri.lastPathSegment ?: "file"
+        val text = try {
+            contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+                val sb = StringBuilder()
+                val buf = CharArray(8192)
+                var total = 0
+                while (total < MAX_KEY_FILE_BYTES) {
+                    val n = reader.read(buf, 0, minOf(buf.size, MAX_KEY_FILE_BYTES - total))
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                    total += n
+                }
+                sb.toString()
+            }
+        } catch (e: Exception) {
+            savedMsgState = "Đọc file lỗi: ${e.message}"
+            WatchService.log("Nhập key từ file lỗi: ${e.message}")
+            return
+        }
+        if (text == null) {
+            savedMsgState = "Đọc file lỗi: không mở được file"
+            WatchService.log("Nhập key từ file lỗi: không mở được $displayName")
+            return
+        }
+        val key = extractAuthKey(text)
+        if (key == null) {
+            savedMsgState = "Không tìm thấy key 32 ký tự hex trong file $displayName"
+            WatchService.log("Nhập key từ file: không tìm thấy key 32 ký tự hex trong $displayName")
+            return
+        }
+        // Lưu đúng đường EncryptedSharedPreferences mà nút "Lưu key" dùng.
+        AuthKeyStore(this).saveAuthKey(key)
+        authKeyState = key
+        savedMsgState = "Đã nhập auth key từ file $displayName"
+        WatchService.log("Đã nhập auth key từ file $displayName")
+    }
+
+    /**
+     * Tìm key 32 hex trong nội dung file, theo thứ tự ưu tiên:
+     * (a) JSON "encryptKey":"<32 hex>" ; (b) JSON "token":"<32 hex>" ;
+     * (c) 32 hex đứng một mình trên 1 dòng.
+     * KHÔNG bao giờ khớp "beaconKey" (khác key, cũng 32 hex): (a)/(b) chỉ
+     * khớp đúng tên trường encryptKey/token, (c) chỉ khớp dòng chỉ có đúng
+     * 32 hex nên dòng "beaconKey": "..." không lọt được.
+     */
+    private fun extractAuthKey(text: String): String? {
+        Regex("\"encryptKey\"\\s*:\\s*\"([0-9a-fA-F]{32})\"").find(text)?.let {
+            return it.groupValues[1].lowercase()
+        }
+        Regex("\"token\"\\s*:\\s*\"([0-9a-fA-F]{32})\"").find(text)?.let {
+            return it.groupValues[1].lowercase()
+        }
+        Regex("(?m)^[ \\t]*([0-9a-fA-F]{32})[ \\t]*\\r?$").find(text)?.let {
+            return it.groupValues[1].lowercase()
+        }
+        return null
+    }
+
+    /** Ghi nhật ký hiện trên màn hình ra file rồi chia sẻ (để xem/gửi đi khi log chạy nhanh). */
+    private fun exportLog() {
+        val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val filename = "watch5-log-$timestamp.txt"
+        val header = "Redmi Watch 5 Active Companion ${appVersion()} — log xuất lúc " +
+            SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+        try {
+            val file = File(cacheDir, filename)
+            file.bufferedWriter().use { w ->
+                w.write(header)
+                w.newLine()
+                for (line in WatchService.logLines.value) {
+                    w.write(line)
+                    w.newLine()
+                }
+            }
+            val uri = FileProvider.getUriForFile(this, FILE_PROVIDER_AUTHORITY, file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, filename)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Xuất log"))
+            WatchService.log("Đã xuất log: $filename")
+        } catch (e: Exception) {
+            WatchService.log("Xuất log lỗi: ${e.message}")
+        }
+    }
+
+    private fun appVersion(): String {
+        return try {
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            pi.versionName ?: "?"
+        } catch (_: Exception) {
+            "?"
+        }
+    }
+
+    companion object {
+        private const val MAX_KEY_FILE_BYTES = 8 * 1024 * 1024 // 8 MB
+        private const val FILE_PROVIDER_AUTHORITY = "vn.bui.watch5active.fileprovider"
+    }
+
     @Composable
     fun WatchScreen() {
         val status by WatchService.status.collectAsState()
@@ -138,8 +275,6 @@ class MainActivity : ComponentActivity() {
         val activity by WatchService.activitySummary.collectAsState()
         val activitySync by WatchService.lastActivitySync.collectAsState()
         val weather by WatchService.weatherStatus.collectAsState()
-        var authKey by remember { mutableStateOf(AuthKeyStore(this).getAuthKeyHex() ?: "") }
-        var savedMsg by remember { mutableStateOf("") }
 
         Column(
             modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -152,8 +287,8 @@ class MainActivity : ComponentActivity() {
             Text(if (authed) "Đã xác thực" else "Chưa xác thực")
 
             OutlinedTextField(
-                value = authKey,
-                onValueChange = { authKey = it },
+                value = authKeyState,
+                onValueChange = { authKeyState = it },
                 label = { Text("Auth key (32 ký tự hex, từ Mi Fitness)") },
                 visualTransformation = PasswordVisualTransformation(),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -161,18 +296,23 @@ class MainActivity : ComponentActivity() {
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = {
-                    if (authKey.trim().length == 32) {
-                        AuthKeyStore(this@MainActivity).saveAuthKey(authKey.trim())
-                        savedMsg = "Đã lưu auth key (mã hoá trên máy)."
+                    if (authKeyState.trim().length == 32) {
+                        AuthKeyStore(this@MainActivity).saveAuthKey(authKeyState.trim())
+                        savedMsgState = "Đã lưu auth key (mã hoá trên máy)."
                     } else {
-                        savedMsg = "Auth key phải đúng 32 ký tự hex."
+                        savedMsgState = "Auth key phải đúng 32 ký tự hex."
                     }
                 }) { Text("Lưu key") }
                 Button(onClick = { startServiceAction(WatchService.ACTION_CONNECT) }) { Text("Kết nối") }
                 OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_DISCONNECT) }) { Text("Ngắt") }
                 OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_FIND_WATCH) }) { Text("Tìm đồng hồ") }
             }
-            if (savedMsg.isNotEmpty()) Text(savedMsg)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { keyFileLauncher.launch(arrayOf("*/*")) }) {
+                    Text("Nhập key từ file")
+                }
+            }
+            if (savedMsgState.isNotEmpty()) Text(savedMsgState)
 
             // Thông báo điện thoại -> đồng hồ: cần quyền đọc thông báo
             Text(
@@ -209,6 +349,11 @@ class MainActivity : ComponentActivity() {
                 }
                 OutlinedButton(onClick = { bleScanner.startScan() }) {
                     Text("Quét GATT (BLE)")
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { exportLog() }) {
+                    Text("Xuất log")
                 }
             }
             Text(weather ?: "Chưa có thời tiết")

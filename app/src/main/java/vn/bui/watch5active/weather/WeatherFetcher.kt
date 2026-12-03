@@ -120,6 +120,10 @@ fun kmhToBeaufort(kmh: Double): Int = when {
     else -> 12
 }
 
+/** Key giả "accu:<hash>" — giống Gadgetbridge, dùng cho cả metadata lẫn danh sách vị trí. */
+fun locationKeyFor(locationName: String): String =
+    "accu:${(locationName.hashCode() and Int.MAX_VALUE) % 1000000}"
+
 /** Định dạng ISO có múi giờ kiểu Gadgetbridge: 2026-12-02T09:30:00+07:00 */
 fun formatIsoWithOffset(timeMs: Long): String {
     val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
@@ -194,6 +198,17 @@ class WeatherFetcher(
         } catch (e: Exception) {
             onLog("Lấy thời tiết lỗi mạng: ${e.javaClass.simpleName}: ${e.message}")
             loadCache() ?: loadExpiredCache()
+        }
+    }
+
+    /** Tên vị trí lần lấy thời tiết trước (đọc từ cache), null nếu chưa từng lấy. */
+    fun cachedLocationName(): String? {
+        val jsonStr = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("data", null) ?: return null
+        return try {
+            JSONObject(jsonStr).optString("city").takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
         }
     }
 

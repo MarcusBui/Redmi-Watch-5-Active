@@ -52,6 +52,17 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 
+        <!-- Xuất log: chia sẻ file log trong cacheDir (FileProvider, không cần quyền đọc bộ nhớ) -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="vn.bui.watch5active.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
         <!-- Đẩy thông báo điện thoại -> đồng hồ (Notification, Command type 7) -->
         <service
             android:name=".service.WatchNotificationListener"

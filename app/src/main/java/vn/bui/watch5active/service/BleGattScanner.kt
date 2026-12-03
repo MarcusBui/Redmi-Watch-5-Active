@@ -334,6 +334,7 @@ class BleGattScanner(private val context: Context) {
             19 -> "thiết bị ngắt (0x13)"
             22 -> "máy ngắt (0x16)"
             133 -> "lỗi GATT chung của Android (0x85)"
+            147 -> "không thiết lập được kết nối BLE (0x93) — thử ngắt kết nối Classic rồi quét lại"
             else -> "mã $status"
         }
     }

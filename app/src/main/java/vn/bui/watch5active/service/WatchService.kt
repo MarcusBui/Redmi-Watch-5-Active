@@ -38,6 +38,7 @@ import vn.bui.watch5active.protocol.XiaomiAuth
 import vn.bui.watch5active.weather.WeatherData
 import vn.bui.watch5active.weather.WeatherFetcher
 import vn.bui.watch5active.weather.formatIsoWithOffset
+import vn.bui.watch5active.weather.locationKeyFor
 import vn.bui.watch5active.weather.kmhToBeaufort
 import vn.bui.watch5active.weather.wmoDescription
 import vn.bui.watch5active.weather.wmoToXiaomi
@@ -523,7 +524,7 @@ class WatchService : Service() {
                         "Đồng hồ đã nhận thời tiết (subtype=${cmd.subtype}, " +
                             "status=${if (cmd.hasStatus()) cmd.status else "?"})"
                     )
-                    5 -> log("Đồng hồ hỏi danh sách vị trí thời tiết — chưa hỗ trợ nhiều vị trí")
+                    5 -> sendWeatherLocations() // CMD_GET_LOCATIONS — đồng hồ mở app thời tiết thì hỏi danh sách vị trí trước
                     else -> log("Command thời tiết subtype=${cmd.subtype} — chưa xử lý")
                 }
             }
@@ -1246,9 +1247,43 @@ class WatchService : Service() {
         }.start()
     }
 
+    /**
+     * Trả lời danh sách vị trí thời tiết (type 10 subtype 5).
+     * Đồng hồ mở app thời tiết thì hỏi danh sách vị trí trước; trước đây
+     * chỉ ghi log mà không trả lời nên đồng hồ báo "bật cập nhật thời tiết".
+     * Trả đúng subtype 5 với Weather.locations — theo XiaomiWeatherService.java
+     * (Gadgetbridge master): CMD_GET_LOCATIONS = 5, và phía đồng hồ trả lời
+     * yêu cầu này cũng bằng subtype 5 kèm locations (onWeatherLocationsReceived
+     * đọc cmd.getWeather().getLocations()); CMD_SET_LOCATIONS = 6 chỉ dùng
+     * khi điện thoại chủ động đặt lại danh sách. Proto xiaomi.proto:745 cũng
+     * ghi locations = "response to 10, 5 (get location list)".
+     * Chỉ có 1 vị trí: tên vị trí lần lấy thời tiết trước, chưa có thì Cà Mau.
+     */
+    private fun sendWeatherLocations() {
+        if (!isAuthenticated.value) {
+            log("Chưa xác thực — chưa gửi được danh sách vị trí thời tiết")
+            return
+        }
+        val name = WeatherFetcher(this, ::onLog).cachedLocationName() ?: "Cà Mau"
+        val locations = XiaomiProto.WeatherLocations.newBuilder()
+            .addLocation(
+                XiaomiProto.WeatherLocation.newBuilder()
+                    .setCode(locationKeyFor(name))
+                    .setName(name)
+            ).build()
+        sendProtobuf(
+            XiaomiProto.Command.newBuilder()
+                .setType(10)
+                .setSubtype(5) // CMD_GET_LOCATIONS — trả lời đúng subtype nó hỏi
+                .setWeather(XiaomiProto.Weather.newBuilder().setLocations(locations))
+                .build()
+        )
+        log("Đã gửi danh sách vị trí thời tiết (1 vị trí: $name)")
+    }
+
     private fun weatherMetadata(data: WeatherData): XiaomiProto.WeatherMetadata {
         // Gadgetbridge dùng key giả "accu:<hash>" vì Open-Meteo không có key
-        val locationKey = "accu:${(data.locationName.hashCode() and Int.MAX_VALUE) % 1000000}"
+        val locationKey = locationKeyFor(data.locationName)
         return XiaomiProto.WeatherMetadata.newBuilder()
             .setPublicationTimestamp(formatIsoWithOffset(System.currentTimeMillis()))
             .setCityName("")
