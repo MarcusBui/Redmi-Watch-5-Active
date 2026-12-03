@@ -13,8 +13,8 @@ android {
         applicationId = "vn.bui.watch5active"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "0.3.2"
+        versionCode = 12
+        versionName = "0.3.3"
     }
 
     buildTypes {
@@ -72,6 +72,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.5")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.5")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    // Đọc thư mục log qua SAF (DocumentFile) để tự tìm auth key
+    implementation("androidx.documentfile:documentfile:1.0.1")
 
     // Protobuf runtime for xiaomi.proto (Command/Auth/System/Health/...)
     // Full protobuf-java (not javalite): Gadgetbridge's generated XiaomiProto

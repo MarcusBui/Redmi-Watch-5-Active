@@ -2,12 +2,15 @@ package vn.bui.watch5active
 
 import android.Manifest
 import android.app.NotificationManager
+import android.content.ContentValues
 import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -37,10 +40,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import vn.bui.watch5active.auth.AutoKeyFinder
+import vn.bui.watch5active.auth.extractAuthKey
 import vn.bui.watch5active.data.AuthKeyStore
 import vn.bui.watch5active.service.BleGattScanner
 import vn.bui.watch5active.service.WatchNotificationListener
@@ -70,6 +76,17 @@ class MainActivity : ComponentActivity() {
         if (uri != null) importAuthKeyFromFile(uri) // user hủy picker thì im lặng
     }
 
+    // Tìm key tự động: chọn thư mục log 1 lần (SAF) — quyền được lưu lại để
+    // quét tự động mãi về sau, không cần chọn lại từng file.
+    private val keyTreeLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) onLogTreePicked(uri) // user hủy picker thì im lặng
+    }
+
+    private var allFilesAccessGranted by mutableStateOf(false)
+    private var autoFindRunning = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestPermissions()
@@ -86,6 +103,9 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         WatchService.isAppInForeground = true
+        // Quyền "tất cả file" do user bật trong Cài đặt hệ thống — kiểm tra
+        // lại mỗi lần quay về app để cập nhật nút "Cho phép tất cả file".
+        allFilesAccessGranted = AutoKeyFinder.hasAllFilesAccess()
         // Quyền đọc thông báo do user bật trong Cài đặt hệ thống — kiểm tra
         // lại mỗi lần quay về app để cập nhật dòng trạng thái.
         notifAccessEnabled = isNotificationAccessEnabled()
@@ -194,42 +214,139 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
-     * Tìm key 32 hex trong nội dung file, theo thứ tự ưu tiên:
-     * (a) JSON "encryptKey":"<32 hex>" ; (b) JSON "token":"<32 hex>" ;
-     * (c) 32 hex đứng một mình trên 1 dòng.
-     * KHÔNG bao giờ khớp "beaconKey" (khác key, cũng 32 hex): (a)/(b) chỉ
-     * khớp đúng tên trường encryptKey/token, (c) chỉ khớp dòng chỉ có đúng
-     * 32 hex nên dòng "beaconKey": "..." không lọt được.
+     * User vừa chọn thư mục chứa log Mi Fitness: giữ quyền đọc thư mục lại
+     * (persistable) để quét tự động mãi về sau, rồi tìm key ngay.
      */
-    private fun extractAuthKey(text: String): String? {
-        Regex("\"encryptKey\"\\s*:\\s*\"([0-9a-fA-F]{32})\"").find(text)?.let {
-            return it.groupValues[1].lowercase()
+    private fun onLogTreePicked(uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            )
+        } catch (e: Exception) {
+            savedMsgState = "Không giữ được quyền đọc thư mục: ${e.message}"
+            WatchService.log("Chọn thư mục log lỗi: ${e.message}")
+            return
         }
-        Regex("\"token\"\\s*:\\s*\"([0-9a-fA-F]{32})\"").find(text)?.let {
-            return it.groupValues[1].lowercase()
+        getSharedPreferences(AutoKeyFinder.PREFS_NAME, MODE_PRIVATE).edit()
+            .putString(AutoKeyFinder.PREF_KEY_LOG_TREE_URI, uri.toString())
+            .apply()
+        val name = try {
+            DocumentFile.fromTreeUri(this, uri)?.name
+        } catch (_: Exception) {
+            null
+        } ?: "thư mục đã chọn"
+        savedMsgState = "Đã nhớ thư mục log: $name"
+        WatchService.log("Đã nhớ thư mục log: $name — đang tự tìm key…")
+        runAutoFindKey(thenConnect = false)
+    }
+
+    /**
+     * Tự tìm auth key trong file log (thư mục đã nhớ qua SAF, rồi thư mục
+     * Mi Fitness + Download nếu đã cấp quyền tất cả file). Chạy trên thread
+     * nền; tìm được thì lưu key rồi nối máy (nếu [thenConnect]).
+     */
+    private fun runAutoFindKey(thenConnect: Boolean) {
+        if (autoFindRunning) {
+            WatchService.log("Đang tự tìm key — chờ kết quả")
+            return
         }
-        Regex("(?m)^[ \\t]*([0-9a-fA-F]{32})[ \\t]*\\r?$").find(text)?.let {
-            return it.groupValues[1].lowercase()
+        autoFindRunning = true
+        Thread {
+            val (found, report) = AutoKeyFinder(this).findKey()
+            runOnUiThread {
+                autoFindRunning = false
+                if (found != null) {
+                    AuthKeyStore(this).saveAuthKey(found.key)
+                    authKeyState = found.key
+                    savedMsgState = "Đã tự tìm thấy key trong ${found.source}"
+                    WatchService.log("Đã tự tìm thấy auth key trong ${found.source}")
+                } else {
+                    val treePart = if (report.treeScanned) {
+                        "thư mục log đã nhớ (${report.treeFileCount} file)"
+                    } else {
+                        "chưa chọn thư mục log"
+                    }
+                    val directPart = if (report.allFilesGranted) {
+                        "thư mục Mi Fitness + Download"
+                    } else {
+                        "chưa cấp quyền tất cả file"
+                    }
+                    savedMsgState = "Chưa tìm thấy key tự động."
+                    WatchService.log(
+                        "Chưa tìm thấy key tự động — đã quét $treePart + $directPart. " +
+                            "Bấm 'Chọn thư mục log' trỏ tới thư mục chứa file log Mi Fitness, " +
+                            "hoặc bấm 'Cho phép tất cả file' rồi bấm 'Tìm key tự động'."
+                    )
+                }
+                if (thenConnect) startServiceAction(WatchService.ACTION_CONNECT)
+            }
+        }.start()
+    }
+
+    /** Nội dung log để ghi file — dùng chung cho "Xuất log" (chia sẻ) và "Lưu log" (Download). */
+    private fun buildLogText(): String {
+        val header = "Redmi Watch 5 Active Companion ${appVersion()} — log xuất lúc " +
+            SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+        return buildString {
+            appendLine(header)
+            for (line in WatchService.logLines.value) appendLine(line)
         }
-        return null
+    }
+
+    /**
+     * Lưu nhật ký hiện trên màn hình vào thư mục Download (MediaStore, Android 10+;
+     * không cần quyền đọc bộ nhớ). Máy cũ hơn thì lưu vào thư mục riêng của app.
+     */
+    private fun saveLogToDownloads() {
+        val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val filename = "watch5-log-$timestamp.txt"
+        val content = buildLogText()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }
+                val uri = contentResolver.insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values
+                )
+                if (uri == null) {
+                    WatchService.log("Lưu log lỗi: không tạo được file trong Download")
+                    return
+                }
+                contentResolver.openOutputStream(uri)?.use {
+                    it.write(content.toByteArray(Charsets.UTF_8))
+                } ?: run {
+                    WatchService.log("Lưu log lỗi: không mở được file trong Download")
+                    return
+                }
+                savedMsgState = "Đã lưu log: Download/$filename"
+                WatchService.log("Đã lưu log: Download/$filename")
+            } else {
+                val dir = getExternalFilesDir(null)
+                if (dir == null) {
+                    WatchService.log("Lưu log lỗi: không có thư mục ngoài")
+                    return
+                }
+                val file = File(dir, filename)
+                file.writeText(content, Charsets.UTF_8)
+                savedMsgState = "Đã lưu log: ${file.absolutePath}"
+                WatchService.log("Đã lưu log: ${file.absolutePath}")
+            }
+        } catch (e: Exception) {
+            WatchService.log("Lưu log lỗi: ${e.message}")
+        }
     }
 
     /** Ghi nhật ký hiện trên màn hình ra file rồi chia sẻ (để xem/gửi đi khi log chạy nhanh). */
     private fun exportLog() {
         val timestamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val filename = "watch5-log-$timestamp.txt"
-        val header = "Redmi Watch 5 Active Companion ${appVersion()} — log xuất lúc " +
-            SimpleDateFormat("dd/MM/yyyy HH:mm:ss", Locale.getDefault()).format(Date())
         try {
             val file = File(cacheDir, filename)
-            file.bufferedWriter().use { w ->
-                w.write(header)
-                w.newLine()
-                for (line in WatchService.logLines.value) {
-                    w.write(line)
-                    w.newLine()
-                }
-            }
+            file.writeText(buildLogText(), Charsets.UTF_8)
             val uri = FileProvider.getUriForFile(this, FILE_PROVIDER_AUTHORITY, file)
             val send = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
@@ -303,13 +420,49 @@ class MainActivity : ComponentActivity() {
                         savedMsgState = "Auth key phải đúng 32 ký tự hex."
                     }
                 }) { Text("Lưu key") }
-                Button(onClick = { startServiceAction(WatchService.ACTION_CONNECT) }) { Text("Kết nối") }
+                Button(onClick = {
+                    // Chưa có key lưu sẵn thì tự tìm trong file log trước rồi mới nối.
+                    if (!AuthKeyStore(this@MainActivity).hasAuthKey() &&
+                        authKeyState.trim().isEmpty()
+                    ) {
+                        savedMsgState = "Đang tự tìm auth key trong file log…"
+                        runAutoFindKey(thenConnect = true)
+                    } else {
+                        startServiceAction(WatchService.ACTION_CONNECT)
+                    }
+                }) { Text("Kết nối") }
                 OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_DISCONNECT) }) { Text("Ngắt") }
                 OutlinedButton(onClick = { startServiceAction(WatchService.ACTION_FIND_WATCH) }) { Text("Tìm đồng hồ") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { keyFileLauncher.launch(arrayOf("*/*")) }) {
                     Text("Nhập key từ file")
+                }
+                OutlinedButton(onClick = { runAutoFindKey(thenConnect = false) }) {
+                    Text("Tìm key tự động")
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { keyTreeLauncher.launch(null) }) {
+                    Text("Chọn thư mục log")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !allFilesAccessGranted) {
+                    OutlinedButton(onClick = {
+                        // Quyền "tất cả file" chỉ có từ Android 11 — nút này
+                        // chỉ hiện khi máy đủ mới mà chưa cấp.
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            try {
+                                startActivity(
+                                    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                        data = Uri.parse("package:$packageName")
+                                    }
+                                )
+                                WatchService.log("Đã mở Cài đặt — bật 'Cho phép truy cập tất cả file' rồi quay lại bấm 'Tìm key tự động'")
+                            } catch (e: Exception) {
+                                WatchService.log("Mở Cài đặt tất cả file lỗi: ${e.message}")
+                            }
+                        }
+                    }) { Text("Cho phép tất cả file") }
                 }
             }
             if (savedMsgState.isNotEmpty()) Text(savedMsgState)
@@ -354,6 +507,9 @@ class MainActivity : ComponentActivity() {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { exportLog() }) {
                     Text("Xuất log")
+                }
+                OutlinedButton(onClick = { saveLogToDownloads() }) {
+                    Text("Lưu log")
                 }
             }
             Text(weather ?: "Chưa có thời tiết")
